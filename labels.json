@@ -1,0 +1,30 @@
+[
+  { "name": "type: bug", "color": "d73a4a", "description": "Code does something other than intended" },
+  { "name": "type: feature", "color": "a2eeef", "description": "New feature, mode, or capability" },
+  { "name": "type: perf", "color": "fbca04", "description": "Performance improvement without changing results" },
+  { "name": "type: tooling", "color": "c5def5", "description": "CI, build, scripts, developer tooling, or tests" },
+  { "name": "type: docs", "color": "0075ca", "description": "Documentation improvements or additions" },
+  { "name": "type: chore", "color": "e6e6e6", "description": "Maintenance, refactoring, or hardening" },
+
+  { "name": "priority: P0", "color": "b60205", "description": "Critical: broken default, security issue, data loss, or crash now" },
+  { "name": "priority: P1", "color": "d93f0b", "description": "Next (ICE 36 or more)" },
+  { "name": "priority: P2", "color": "fbca04", "description": "Later (ICE 18 to 35)" },
+  { "name": "priority: P3", "color": "c2e0c6", "description": "Someday (ICE below 18)" },
+
+  { "name": "effort: S", "color": "c2e0c6", "description": "Under 1 hour: isolated fix or small tweak (ease 5)" },
+  { "name": "effort: M", "color": "fef2c0", "description": "1 to 3 hours: small change with tests (ease 4)" },
+  { "name": "effort: L", "color": "f9d0c4", "description": "3 to 8 hours: full module, tests, and review passes (ease 3)" },
+  { "name": "effort: XL", "color": "e99695", "description": "Over 8 hours or redesign: split before starting (ease 1-2)" },
+
+  { "name": "status: in progress", "color": "0052cc", "description": "Actively being worked on" },
+  { "name": "status: blocked", "color": "000000", "description": "Blocked on another issue or external dependency" },
+  { "name": "status: needs owner", "color": "7057ff", "description": "Needs owner decision or manual verification" },
+
+  { "name": "triage: needed", "color": "ededed", "description": "Not rated yet (missing priority: or effort: label)" },
+  { "name": "owner request", "color": "f9d0c4", "description": "Explicitly requested by the repository owner" },
+
+  { "name": "outcome: shipped", "color": "0e8a16", "description": "Closed: merged and active in default behavior" },
+  { "name": "outcome: wontfix", "color": "ffffff", "description": "Closed: intentionally not planned" },
+  { "name": "outcome: duplicate", "color": "cfd3d7", "description": "Closed: duplicate of another issue" },
+  { "name": "outcome: negative result", "color": "b60205", "description": "Closed: investigated or measured and refuted" }
+]

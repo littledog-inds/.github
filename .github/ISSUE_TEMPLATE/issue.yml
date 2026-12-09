@@ -1,0 +1,48 @@
+name: Issue
+description: Report a bug, request a feature, or propose a performance/tooling improvement
+labels: ["triage: needed"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Every open issue gets one `type:`, one `priority:`, and one `effort:` label (plus optional `area:`), with a triage comment recording its ICE score (`impact × confidence × ease`, each 1–5).
+  - type: dropdown
+    id: type
+    attributes:
+      label: Type
+      options:
+        - "bug: code does something other than intended"
+        - "feature: new mode, command, or capability"
+        - "perf: speed or memory improvement"
+        - "tooling: CI, scripts, tests, or dev workflow"
+        - "docs: documentation improvement"
+        - "chore: maintenance, refactoring, or hardening"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What is wrong or needed
+      description: Concrete facts, repro steps, or file/line pointers if known.
+    validations:
+      required: true
+  - type: dropdown
+    id: evidence
+    attributes:
+      label: Confidence / evidence
+      options:
+        - "reproduced locally or in CI"
+        - "verified by reading the code"
+        - "reported, not yet reproduced"
+        - "idea / proposal"
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+      value: |
+        - [ ] Behavior implemented and covered by tests
+        - [ ] Lint, CI, and adversarial review pass
+    validations:
+      required: true

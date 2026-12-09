@@ -1,0 +1,70 @@
+name: Reusable Issue Hygiene & Path Warning
+
+on:
+  workflow_call:
+    inputs:
+      issue_number:
+        description: Issue number to check for personal paths, area labels, and likely duplicates
+        required: true
+        type: string
+      comment_id:
+        description: Optional comment ID when triggered by issue_comment
+        required: false
+        type: string
+        default: ''
+      helper_ref:
+        description: Immutable 40-char commit SHA of littledog-inds/.github to check out scripts/issue-hygiene.mjs from
+        required: true
+        type: string
+      trusted_logins:
+        description: Comma-separated GitHub logins authorized as org maintainers (MEMBER) in addition to repo OWNER
+        required: false
+        type: string
+        default: 'ookla-ariel-ride'
+
+permissions:
+  issues: write
+
+concurrency:
+  group: issue-hygiene-${{ github.repository }}-${{ inputs.issue_number }}
+  cancel-in-progress: false
+
+jobs:
+  hygiene:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Validate pinned helper commit SHA
+        id: ref
+        shell: bash
+        env:
+          HELPER_REF: ${{ inputs.helper_ref }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$HELPER_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "helper_ref must be a full 40-character lowercase commit SHA of littledog-inds/.github" >&2
+            exit 1
+          fi
+          printf 'rev=%s\n' "$HELPER_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout shared hygiene helper at pinned commit SHA
+        uses: actions/checkout@v4
+        with:
+          repository: littledog-inds/.github
+          ref: ${{ steps.ref.outputs.rev }}
+          path: hygiene-kit
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run deterministic path detection & issue hygiene
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+          COMMENT_ID: ${{ inputs.comment_id }}
+          TRUSTED_LOGINS: ${{ inputs.trusted_logins }}
+        run: node "${GITHUB_WORKSPACE}/hygiene-kit/scripts/issue-hygiene.mjs"
