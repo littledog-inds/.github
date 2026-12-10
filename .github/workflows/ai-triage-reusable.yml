@@ -1,0 +1,91 @@
+name: Reusable Zero-Secret AI Issue Triage (GitHub Models)
+
+on:
+  workflow_call:
+    inputs:
+      issue_number:
+        description: Issue number to triage
+        required: true
+        type: string
+      helper_ref:
+        description: Immutable 40-char commit SHA of littledog-inds/.github to check out scripts/ai-triage.mjs from
+        required: true
+        type: string
+      model:
+        description: GitHub Models model ID to use for triage
+        required: false
+        type: string
+        default: 'openai/gpt-4.1-mini'
+      trigger_mode:
+        description: Trigger mode ('opened' or 'command')
+        required: false
+        type: string
+        default: 'opened'
+      comment_id:
+        description: Optional triggering comment ID (used to verify maintainer authorization in 'command' mode)
+        required: false
+        type: string
+        default: ''
+      trusted_logins:
+        description: Comma-separated GitHub logins authorized as trusted maintainers (MEMBER) in addition to repo OWNER
+        required: false
+        type: string
+        default: 'ookla-ariel-ride'
+
+permissions:
+  contents: read
+  issues: write
+  models: read
+
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: ai-triage-${{ github.repository }}-${{ inputs.issue_number }}
+      cancel-in-progress: false
+    steps:
+      - name: Validate pinned helper commit SHA
+        id: ref
+        shell: bash
+        env:
+          HELPER_REF: ${{ inputs.helper_ref }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$HELPER_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "helper_ref must be a full 40-character lowercase commit SHA of littledog-inds/.github" >&2
+            exit 1
+          fi
+          printf 'rev=%s\n' "$HELPER_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout caller repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout shared triage helper at pinned commit SHA
+        uses: actions/checkout@v4
+        with:
+          repository: littledog-inds/.github
+          ref: ${{ steps.ref.outputs.rev }}
+          path: .triage-kit
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run GitHub Models AI triage
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+          MODEL: ${{ inputs.model }}
+          TRIGGER_MODE: ${{ inputs.trigger_mode }}
+          COMMENT_ID: ${{ inputs.comment_id }}
+          TRUSTED_LOGINS: ${{ inputs.trusted_logins }}
+          REPO_DIR: ${{ github.workspace }}
+        run: node "${GITHUB_WORKSPACE}/.triage-kit/scripts/ai-triage.mjs"

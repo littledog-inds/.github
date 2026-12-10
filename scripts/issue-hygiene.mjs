@@ -21,7 +21,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const GITHUB_API_BASE = 'https://api.github.com';
+export const GITHUB_GRAPHQL_URL = 'https://api.github.com/graphql';
 export const HYGIENE_MARKER = '<!-- hm-gh-actions-hygiene -->';
+export const SPAM_DEFENSE_MARKER = '<!-- hm-gh-actions-spam-defense -->';
 
 const IGNORED_WIN_USERS = new Set(['public', 'default', 'default user', 'all users', '<user>', 'user', '~']);
 const IGNORED_POSIX_USERS = new Set(['shared', '<user>', 'user', '~']);
@@ -445,6 +447,251 @@ export function isAuthorizedMaintainer(resource, trustedLogins = new Set()) {
   return false;
 }
 
+const UNTRUSTED_ASSOCIATIONS = new Set(['NONE', 'FIRST_TIME_CONTRIBUTOR', 'FIRST_TIMER']);
+
+const PS_IEX_RE = /\b(?:iex|Invoke-Expression)\b/i;
+const PS_DOWNLOAD_RE =
+  /\b(?:irm|iwr|Invoke-RestMethod|Invoke-WebRequest|DownloadString|DownloadFile|DownloadData|(?:System\.)?Net\.WebClient)\b/i;
+const PS_FORMAT_OBF_RE = /["'][^"'\r\n]*\{0\}[^"'\r\n]*["']\s*-f\s*["']/i;
+const PS_OBF_OR_EVASION_RE =
+  /["'][^"'\r\n]*\{0\}[^"'\r\n]*["']\s*-f\s*["']|\bFromBase64String\b|\[(?:System\.)?Text\.Encoding\]|(?:\[char\]\s*\d+\s*\+\s*){2,}|\[\s*char\s*\[\s*\]\s*\]|\b-join\s*\(\s*(?:0x[0-9a-f]+|\d+)|(?:^|\s)-(?:w|win|window|windowstyle)\s+(?:h|hid|hidden|1)\b|https?:\/\/(?:\d{1,3}\.){3}\d{1,3}(?:[:/]|$)/im;
+const PS_ENCODED_RE =
+  /\b(?:powershell(?:\.exe)?|pwsh(?:\.exe)?)\b[^\r\n]{0,160}(?:^|\s)-(?:e|ec|en|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\s+["']?[A-Za-z0-9+/]{24,}={0,2}["']?(?=$|[\s"'`;&|)])/im;
+
+const LOLBIN_RULES = [
+  { re: /\bmshta(?:\.exe)?\b[^\r\n]{0,120}https?:\/\//i, reason: 'mshta remote payload lure' },
+  { re: /\bcertutil(?:\.exe)?\b[^\r\n]{0,120}[-/]urlcache\b/i, reason: 'certutil urlcache download lure' },
+  { re: /\bbitsadmin(?:\.exe)?\b[^\r\n]{0,120}[-/]transfer\b/i, reason: 'bitsadmin transfer download lure' },
+  { re: /\brundll32(?:\.exe)?\b[^\r\n]{0,160}https?:\/\//i, reason: 'rundll32 remote payload lure' },
+];
+
+const SHELL_PIPE_EXEC_RE =
+  /\b(?:curl|wget)\b[^\r\n]{0,300}\|\s*(?:[^\r\n|]{0,120}\|\s*)*(?:(?:\/usr\/bin\/|\/bin\/)?(?:sh|bash|zsh|dash|ksh|python[23]?|perl))\b/i;
+const SHELL_OBFUSCATION_RE =
+  /\bbase64\b[^\r\n|;]{0,40}(?:-d|-D|--decode)\b|\bb64decode\b|\|\s*(?:(?:\/usr\/bin\/|\/bin\/)?(?:sh|bash|zsh|dash|ksh))\b[^\r\n;&|]{0,40}\beval\b|(?:\\x[0-9a-f]{2}){3,}|\bprintf\b[^\r\n]{0,120}\\x[0-9a-f]{2}|\bxxd\s+-r\b/i;
+
+/**
+ * Returns true when a comment author is an untrusted non-maintainer (NONE / FIRST_TIME_CONTRIBUTOR / FIRST_TIMER)
+ * and not `github-actions[bot]`.
+ */
+export function isUntrustedCommenter(comment, trustedLogins = new Set()) {
+  if (!comment || typeof comment !== 'object') return false;
+  if (isAuthorizedMaintainer(comment, trustedLogins)) return false;
+  const login = String(comment.user?.login || '').toLowerCase();
+  if (login === 'github-actions[bot]') return false;
+  const assoc = String(comment.author_association || '');
+  return UNTRUSTED_ASSOCIATIONS.has(assoc);
+}
+
+/**
+ * Detect high-confidence download-and-execute malware/ClickFix spam lures in untrusted comments.
+ * Requires obfuscation, stealth-evasion flags, or raw-IP staging on PowerShell/shell download-exec
+ * commands so legitimate official installers (Scoop, uv, Chocolatey, curl|bash) are never deleted.
+ * Returns `{ matched: true, reason }` on detection, or `null` for benign text.
+ * @param {string} body
+ * @returns {{ matched: true, reason: string } | null}
+ */
+export function detectMaliciousSpamComment(body) {
+  if (typeof body !== 'string' || !body.trim()) return null;
+
+  const lines = body.split(/\r?\n/);
+
+  // 1. PowerShell iex/Invoke-Expression combined with format-string/base64/char obfuscation,
+  //    hidden-window evasion, or raw-IP download-and-execute staging on the same line
+  for (const line of lines) {
+    if (PS_IEX_RE.test(line) && PS_FORMAT_OBF_RE.test(line)) {
+      return { matched: true, reason: 'PowerShell iex format-string obfuscation lure' };
+    }
+    if (PS_IEX_RE.test(line) && PS_DOWNLOAD_RE.test(line) && PS_OBF_OR_EVASION_RE.test(line)) {
+      return { matched: true, reason: 'PowerShell obfuscated/stealth download-and-execute (iex) lure' };
+    }
+  }
+
+  // 2. PowerShell / pwsh encoded command with base64 blob (>= 24 chars)
+  if (PS_ENCODED_RE.test(body)) {
+    return { matched: true, reason: 'PowerShell encoded command lure' };
+  }
+
+  // 3. Windows LOLBin remote download/execute lures
+  for (const rule of LOLBIN_RULES) {
+    if (rule.re.test(body)) {
+      return { matched: true, reason: rule.reason };
+    }
+  }
+
+  // 4. curl/wget piped directly into shell/python/perl combined with base64 decode, eval, or format/hex obfuscation
+  for (const line of lines) {
+    if (SHELL_PIPE_EXEC_RE.test(line) && SHELL_OBFUSCATION_RE.test(line)) {
+      return { matched: true, reason: 'obfuscated curl/wget pipe-to-shell lure' };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Returns true only when a comment was authored by `github-actions[bot]` and begins with `SPAM_DEFENSE_MARKER`.
+ */
+export function isAuthenticSpamDefenseComment(comment) {
+  if (!comment || typeof comment !== 'object') return false;
+  const login = String(comment.user?.login || '').toLowerCase();
+  if (login !== 'github-actions[bot]') return false;
+  return String(comment.body || '').trimStart().startsWith(SPAM_DEFENSE_MARKER);
+}
+
+/**
+ * Parse cumulative neutralized count and already-neutralized comment IDs from an existing spam-defense audit note.
+ */
+export function parseSpamDefenseState(body) {
+  if (typeof body !== 'string' || !body) return { count: 0, ids: new Set() };
+  const ids = new Set();
+  const idsMatch = /<!--\s*spam-defense-ids:\s*([0-9,\s]+)\s*-->/i.exec(body);
+  if (idsMatch) {
+    for (const part of idsMatch[1].split(',')) {
+      const trimmed = part.trim();
+      if (/^[1-9]\d{0,15}$/.test(trimmed)) {
+        const n = Number(trimmed);
+        if (Number.isSafeInteger(n)) ids.add(n);
+      }
+    }
+  }
+  let count = 0;
+  const metaMatch = /<!--\s*spam-defense-count:\s*(\d+)\s*-->/i.exec(body);
+  if (metaMatch) {
+    const n = Number(metaMatch[1]);
+    if (Number.isSafeInteger(n) && n >= 0) count = n;
+  } else {
+    const textMatch = /minimized\s+\*\*(\d+)\*\*\s+suspected\s+malware-spam/i.exec(body);
+    if (textMatch) {
+      const n = Number(textMatch[1]);
+      if (Number.isSafeInteger(n) && n >= 0) count = n;
+    }
+  }
+  return { count: Math.max(count, ids.size), ids };
+}
+
+/**
+ * Parse the cumulative neutralized malware-spam comment count from an existing spam-defense audit note.
+ */
+export function parseSpamDefenseCount(body) {
+  return parseSpamDefenseState(body).count;
+}
+
+/**
+ * Return true when repeated malware-spam activity (>= 2 neutralized comments) warrants locking the issue.
+ */
+export function shouldLockForSpamRaid({ priorSpamCount = 0, newlyNeutralized = 0, alreadyLocked = false } = {}) {
+  const prior = Math.max(0, Number(priorSpamCount) || 0);
+  const added = Math.max(0, Number(newlyNeutralized) || 0);
+  return prior + added >= 2 && alreadyLocked !== true;
+}
+
+/**
+ * Format a concise, redacted spam-defense audit note.
+ * Security: NEVER echoes malicious commands, URLs, payload excerpts, or spammer handles.
+ */
+export function formatSpamDefenseComment({ totalSpamHits, locked = false, commentIds = [] } = {}) {
+  const validIds = [...new Set((commentIds || []).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))]
+    .sort((a, b) => a - b)
+    .slice(-50);
+  const count = Math.max(1, Math.floor(Number(totalSpamHits) || 1), validIds.length);
+  const lines = [
+    SPAM_DEFENSE_MARKER,
+    `<!-- spam-defense-count: ${count} -->`,
+    ...(validIds.length > 0 ? [`<!-- spam-defense-ids: ${validIds.join(',')} -->`] : []),
+    '**Automated Spam Defense (GitHub Actions · `issue-hygiene-reusable.yml`):**',
+    `- Automatically removed or minimized **${count}** suspected malware-spam comment(s) from untrusted account(s).`,
+  ];
+  if (locked) {
+    lines.push(
+      '- Locked conversation (`spam`) after repeated malware-spam activity; repository maintainers retain full write access.'
+    );
+  }
+  return lines.join('\n');
+}
+
+const MINIMIZE_COMMENT_MUTATION = `
+mutation($id: ID!) {
+  minimizeComment(input: { subjectId: $id, classifier: SPAM }) {
+    minimizedComment {
+      isMinimized
+    }
+  }
+}
+`.trim();
+
+/**
+ * Neutralize a suspected malware-spam comment from an untrusted non-maintainer:
+ * 1. Primary: DELETE `/repos/${repo}/issues/comments/${comment.id}`
+ * 2. Fallback: if DELETE returns 403/422 and `comment.node_id` is present, call GraphQL `minimizeComment(classifier: SPAM)`.
+ */
+export async function neutralizeMaliciousComment({ token, repo, comment, trustedLogins = new Set(), fetchImpl = fetch }) {
+  if (!isUntrustedCommenter(comment, trustedLogins)) {
+    return { neutralized: false, action: 'skipped', reason: null };
+  }
+  const match = detectMaliciousSpamComment(String(comment.body || ''));
+  if (!match) {
+    return { neutralized: false, action: 'clean', reason: null };
+  }
+  const id = Number(comment.id);
+  const deleteUrl = `${GITHUB_API_BASE}/repos/${repo}/issues/comments/${id}`;
+  const res = await fetchImpl(deleteUrl, {
+    method: 'DELETE',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+    },
+  });
+
+  if (res.ok) {
+    console.log(`[issue-hygiene] Deleted suspected malware-spam comment ${id} (${match.reason}).`);
+    return { neutralized: true, action: 'deleted', reason: match.reason };
+  }
+  if (res.status === 404) {
+    console.log(`[issue-hygiene] Suspected malware-spam comment ${id} was already deleted (404).`);
+    return { neutralized: true, action: 'already_deleted', reason: match.reason };
+  }
+  if ((res.status === 403 || res.status === 422) && comment.node_id) {
+    const gqlRes = await fetchImpl(GITHUB_GRAPHQL_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        query: MINIMIZE_COMMENT_MUTATION,
+        variables: { id: String(comment.node_id) },
+      }),
+    });
+    if (gqlRes.ok) {
+      const gqlData = await gqlRes.json().catch(() => null);
+      if (gqlData && !gqlData.errors?.length && gqlData.data?.minimizeComment?.minimizedComment?.isMinimized === true) {
+        console.log(
+          `[issue-hygiene] Minimized suspected malware-spam comment ${id} as SPAM via GraphQL fallback (${match.reason}).`
+        );
+        return { neutralized: true, action: 'minimized', reason: match.reason };
+      }
+      const errMsg =
+        gqlData?.errors?.map((e) => e.message).join('; ') || 'minimizeComment did not confirm isMinimized=true';
+      throw new Error(`GitHub GraphQL minimizeComment failed for comment ${id}: ${errMsg}`);
+    }
+    const gqlErrText = await gqlRes.text().catch(() => '');
+    const gqlErr = new Error(
+      `GitHub GraphQL minimizeComment failed (${gqlRes.status}) for comment ${id}: ${gqlErrText.slice(0, 300)}`
+    );
+    gqlErr.status = gqlRes.status;
+    throw gqlErr;
+  }
+
+  const errText = await res.text().catch(() => '');
+  const err = new Error(`GitHub API DELETE ${deleteUrl} failed (${res.status}): ${errText.slice(0, 300)}`);
+  err.status = res.status;
+  throw err;
+}
+
 /**
  * Post or update the single bot hygiene note on an issue (never overwrites human issue/comment bodies).
  */
@@ -498,8 +745,48 @@ export async function runCli() {
     console.log(`[issue-hygiene] Detected personal home paths in #${issueNumber} body.`);
   }
 
+  // Fetch issue comments first so existing spam-defense IDs (already minimized/neutralized) are known before moderating.
+  const { items: allComments, truncated: commentsTruncated } = await ghFetchPaginated(
+    token,
+    `/repos/${repo}/issues/${issueNumber}/comments?per_page=100`
+  );
+  let existingHygieneComment = null;
+  let existingSpamDefenseComment = null;
+  for (const c of allComments) {
+    if (isAuthenticBotHygieneComment(c) && !existingHygieneComment) {
+      existingHygieneComment = c;
+    }
+    if (isAuthenticSpamDefenseComment(c) && !existingSpamDefenseComment) {
+      existingSpamDefenseComment = c;
+    }
+  }
+  const priorSpamState = parseSpamDefenseState(existingSpamDefenseComment?.body || '');
+  const seenNeutralizedIds = new Set(priorSpamState.ids);
+
   const ownerCommentsText = [];
+  let newlyNeutralizedSpam = 0;
   let validatedTriggerCommentId = null;
+
+  async function tryNeutralizeComment(commentObj) {
+    const cId = Number(commentObj?.id);
+    if (!Number.isSafeInteger(cId) || seenNeutralizedIds.has(cId)) {
+      return false;
+    }
+    try {
+      const spamRes = await neutralizeMaliciousComment({ token, repo, comment: commentObj, trustedLogins });
+      if (spamRes.neutralized) {
+        seenNeutralizedIds.add(cId);
+        newlyNeutralizedSpam += 1;
+        return true;
+      }
+    } catch (err) {
+      console.error(
+        `[issue-hygiene] Failed to neutralize suspected malware-spam comment ${cId}: ${err?.message || err}`
+      );
+    }
+    return false;
+  }
+
   if (commentId !== null) {
     const commentPath = `/repos/${repo}/issues/comments/${commentId}`;
     let cObj = null;
@@ -517,7 +804,8 @@ export async function runCli() {
         throw new Error(`Comment ${commentId} does not belong to issue #${issueNumber} (${issue.url})`);
       }
       validatedTriggerCommentId = commentId;
-      if (isAuthorizedMaintainer(cObj, trustedLogins)) {
+      const neutralized = await tryNeutralizeComment(cObj);
+      if (!neutralized && isAuthorizedMaintainer(cObj, trustedLogins)) {
         const cBody = String(cObj.body || '');
         if (redactPersonalPaths(cBody).changed) unredactedPathsDetected = true;
         ownerCommentsText.push(cBody);
@@ -525,18 +813,15 @@ export async function runCli() {
     }
   }
 
-  const { items: allComments, truncated: commentsTruncated } = await ghFetchPaginated(
-    token,
-    `/repos/${repo}/issues/${issueNumber}/comments?per_page=100`
-  );
-  let existingHygieneComment = null;
   for (const c of allComments) {
-    if (isAuthenticBotHygieneComment(c) && !existingHygieneComment) {
-      existingHygieneComment = c;
+    const cId = Number(c.id);
+    if (seenNeutralizedIds.has(cId)) continue;
+    if (await tryNeutralizeComment(c)) {
+      continue;
     }
     if (
       isAuthorizedMaintainer(c, trustedLogins) &&
-      (validatedTriggerCommentId === null || Number(c.id) !== validatedTriggerCommentId)
+      (validatedTriggerCommentId === null || cId !== validatedTriggerCommentId)
     ) {
       const cBody = String(c.body || '');
       if (redactPersonalPaths(cBody).changed) unredactedPathsDetected = true;
@@ -547,6 +832,53 @@ export async function runCli() {
   // Re-fetch current issue snapshot so closed-issue & metadata checks are fresh
   const currentIssue = await ghFetch(token, issuePath);
   body = String(currentIssue.body ?? '');
+
+  // Automated spam-raid defense: lock issue on repeated malware-spam (>= 2) and upsert redacted audit note
+  if (newlyNeutralizedSpam > 0) {
+    const priorSpamCount = priorSpamState.count;
+    const totalSpamHits = Math.max(priorSpamCount + newlyNeutralizedSpam, seenNeutralizedIds.size);
+    let isLocked = currentIssue.locked === true;
+
+    if (shouldLockForSpamRaid({ priorSpamCount, newlyNeutralized: newlyNeutralizedSpam, alreadyLocked: isLocked })) {
+      try {
+        await ghFetch(token, `${issuePath}/lock`, {
+          method: 'PUT',
+          body: { lock_reason: 'spam' },
+        });
+        isLocked = true;
+        console.log(
+          `[issue-hygiene] Locked issue #${issueNumber} (lock_reason=spam) after ${totalSpamHits} suspected malware-spam comment(s).`
+        );
+      } catch (err) {
+        if (err?.status === 403 || err?.status === 422) {
+          console.log(`[issue-hygiene] Could not lock issue #${issueNumber} (${err.status}); continuing.`);
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    if (!commentsTruncated || existingSpamDefenseComment) {
+      const spamNoteBody = formatSpamDefenseComment({
+        totalSpamHits,
+        locked: isLocked,
+        commentIds: [...seenNeutralizedIds],
+      });
+      if (existingSpamDefenseComment && existingSpamDefenseComment.id) {
+        if (String(existingSpamDefenseComment.body || '').trim() !== spamNoteBody.trim()) {
+          await ghFetch(token, `/repos/${repo}/issues/comments/${existingSpamDefenseComment.id}`, {
+            method: 'PATCH',
+            body: { body: spamNoteBody },
+          });
+        }
+      } else {
+        await ghFetch(token, `/repos/${repo}/issues/${issueNumber}/comments`, {
+          method: 'POST',
+          body: { body: spamNoteBody },
+        });
+      }
+    }
+  }
 
   // Always warn about unredacted paths in maintainer comments even if the issue author is a contributor
   if (currentIssue.state !== 'open' || !isAuthorizedMaintainer(currentIssue, trustedLogins)) {
