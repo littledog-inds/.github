@@ -25,11 +25,62 @@ jobs:
         run: |
           set -euo pipefail
 
+          ensure_label() {
+            local name="$1" color="$2" desc="$3"
+            # Create only when missing so existing repository label metadata is preserved.
+            if ! gh label create "$name" -R "$REPO" --color "$color" --description "$desc" >/dev/null 2>&1; then
+              :
+            fi
+          }
+
+          remove_label_exact() {
+            local num="$1" lbl="$2" encoded
+            encoded="$(printf '%s' "$lbl" | jq -sRr @uri)"
+            gh api --method DELETE "/repos/${REPO}/issues/${num}/labels/${encoded}" >/dev/null 2>&1 || true
+          }
+
           ensure_triage_label() {
-            gh label create "triage: needed" -R "$REPO" \
-              --color ededed \
-              --description "Not rated yet (missing priority:, effort:, or milestone)" \
-              --force >/dev/null
+            ensure_label "triage: needed" "ededed" "Not rated yet (missing priority:, effort:, or milestone)"
+          }
+
+          handle_closed_issue() {
+            local num="$1"
+            local labels="$2"
+            local state_reason="$3"
+
+            if ! printf '%s\n' "$labels" | grep -q '^outcome: '; then
+              case "$state_reason" in
+                COMPLETED)
+                  ensure_label "outcome: shipped" "0e8a16" "Closed: merged and active in default behavior"
+                  gh issue edit "$num" -R "$REPO" --add-label "outcome: shipped"
+                  ;;
+                DUPLICATE)
+                  ensure_label "outcome: duplicate" "cfd3d7" "Closed: duplicate of another issue"
+                  gh issue edit "$num" -R "$REPO" --add-label "outcome: duplicate"
+                  ;;
+                NOT_PLANNED)
+                  ensure_label "outcome: wontfix" "ffffff" "Closed: intentionally not planned"
+                  gh issue edit "$num" -R "$REPO" --add-label "outcome: wontfix"
+                  ;;
+              esac
+            fi
+
+            while IFS= read -r lbl; do
+              [ -n "$lbl" ] || continue
+              if [ "$lbl" = "triage: needed" ] || [[ "$lbl" == "status: "* ]]; then
+                remove_label_exact "$num" "$lbl"
+              fi
+            done <<< "$labels"
+          }
+
+          clear_stale_outcomes() {
+            local num="$1" labels="$2"
+            while IFS= read -r lbl; do
+              [ -n "$lbl" ] || continue
+              if [[ "$lbl" == "outcome: "* ]]; then
+                remove_label_exact "$num" "$lbl"
+              fi
+            done <<< "$labels"
           }
 
           open_milestone_count="$(gh api "/repos/${REPO}/milestones?state=open&per_page=1" --jq 'length')"
@@ -80,8 +131,14 @@ jobs:
             is_pr="$(printf '%s' "$meta" | jq -r '.pull_request != null')"
             [ "$is_pr" = "false" ] || exit 0
             state="$(printf '%s' "$meta" | jq -r '.state | ascii_upcase')"
-            [ "$state" = "OPEN" ] || exit 0
             labels="$(printf '%s' "$meta" | jq -r '.labels[].name')"
+            if [ "$state" = "CLOSED" ]; then
+              state_reason="$(printf '%s' "$meta" | jq -r '(.state_reason // "") | ascii_upcase')"
+              handle_closed_issue "$ISSUE_NUMBER" "$labels" "$state_reason"
+              exit 0
+            fi
+            [ "$state" = "OPEN" ] || exit 0
+            clear_stale_outcomes "$ISSUE_NUMBER" "$labels"
             has_ms="$(printf '%s' "$meta" | jq -r '.milestone != null and ((.milestone.state // "open") | ascii_downcase) == "open"')"
             apply_action "$ISSUE_NUMBER" "$labels" "$has_ms"
           else
