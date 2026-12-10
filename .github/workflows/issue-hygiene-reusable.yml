@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     concurrency:
-      group: issue-hygiene-${{ github.repository }}-${{ inputs.issue_number }}
+      group: reusable-issue-hygiene-${{ github.repository }}-${{ inputs.issue_number }}
       cancel-in-progress: false
     steps:
       - name: Validate pinned helper commit SHA
