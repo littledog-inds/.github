@@ -1,0 +1,80 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Shared Renovate preset for littledog-inds repositories (extends via github>littledog-inds/.github). Automerge is off by default so consuming repos opt in only after enforcing required CI checks.",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests",
+    ":semanticCommits",
+    ":semanticCommitTypeAll(chore)"
+  ],
+  "timezone": "America/Los_Angeles",
+  "schedule": [
+    "before 6am on monday"
+  ],
+  "prConcurrentLimit": 5,
+  "prHourlyLimit": 2,
+  "platformAutomerge": true,
+  "automerge": false,
+  "labels": [
+    "dependencies"
+  ],
+  "packageRules": [
+    {
+      "description": "Group non-major GitHub Actions updates and initial SHA digest pins",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "groupName": "github-actions (non-major)",
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "pin",
+        "pinDigest",
+        "digest"
+      ],
+      "addLabels": [
+        "github-actions"
+      ]
+    },
+    {
+      "description": "Label major GitHub Actions updates for explicit review",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "addLabels": [
+        "github-actions"
+      ]
+    },
+    {
+      "description": "Group Linux distro container image updates scoped strictly to distro-pkg-matrix workflows",
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchFileNames": [
+        ".github/workflows/distro-pkg-matrix.yml",
+        ".github/workflows/distro-pkg-matrix.yaml"
+      ],
+      "groupName": "ci-docker-images"
+    }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Track Linux distro container image tags (and optional digests) in distro-pkg-matrix workflows",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/distro-pkg-matrix\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "(?m:^[ \\t]*(?:-[ \\t]+)?image:[ \\t]*[\"']?(?<depName>(?:[a-z0-9.-]+(?::\\d+)?/)?[a-z0-9._/-]+):(?<currentValue>[0-9][a-z0-9._-]*)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?[\"']?[ \\t]*(?:#[^\\r\\n]*)?\\r?$)"
+      ],
+      "datasourceTemplate": "docker",
+      "versioningTemplate": "docker"
+    }
+  ]
+}
