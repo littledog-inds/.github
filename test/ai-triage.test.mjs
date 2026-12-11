@@ -366,3 +366,26 @@ test('parseModelResponse and formatTriageComment drop prompt-injected malware lu
   assert.doesNotMatch(comment, /sy\{0\}core|mshta|https?:\/\/evil\.example|<script>/i);
   assert.match(comment, /@\u200borg\/everyone/);
 });
+
+test('parseModelResponse strips nested HTML tags while preserving comparison operators via HTML entities', () => {
+  const parsed = parseModelResponse(
+    JSON.stringify({
+      type: 'type: bug',
+      areas: ['area: cli'],
+      impact: 3,
+      confidence: 4,
+      ease: 4,
+      summary: 'Exits with code > 0 on Node < 24 and strips <scr<script>ipt>alert(1)</scr</script>ipt>',
+      root_cause_hint: 'Retry when latency >= 500 ms',
+      acceptance_criteria: ['Exit code > 0 when Node < 24'],
+    }),
+    REPO_LABELS
+  );
+
+  assert.ok(parsed.summary.includes('code &gt; 0'));
+  assert.ok(parsed.summary.includes('Node &lt; 24'));
+  assert.doesNotMatch(parsed.summary, /<|>/);
+  assert.doesNotMatch(parsed.summary, /<script/i);
+  assert.ok(parsed.rootCauseHint.includes('latency &gt;= 500 ms'));
+  assert.deepEqual(parsed.acceptanceCriteria, ['Exit code &gt; 0 when Node &lt; 24']);
+});

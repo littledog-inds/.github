@@ -427,8 +427,14 @@ function cleanShortText(val, maxLen = 500) {
   let sanitized = collapsed
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-    .replace(/https?:\/\/\S+/gi, '[url removed]')
-    .replace(/<\/?[a-z][^>]*>/gi, '')
+    .replace(/https?:\/\/\S+/gi, '[url removed]');
+  for (let prev = ''; sanitized !== prev; ) {
+    prev = sanitized;
+    sanitized = sanitized.replace(/<\/?[a-z][^>]*>/gi, '');
+  }
+  sanitized = sanitized
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
     .replace(/`+/g, '')
     .replace(/(^|[\s([{"'])@([a-z0-9])/gi, '$1@\u200b$2')
     .replace(/\s+/g, ' ')

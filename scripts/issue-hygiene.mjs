@@ -466,7 +466,7 @@ const LOLBIN_RULES = [
 ];
 
 const SHELL_PIPE_EXEC_RE =
-  /\b(?:curl|wget)\b[^\r\n]{0,300}\|\s*(?:[^\r\n|]{0,120}\|\s*)*(?:(?:\/usr\/bin\/|\/bin\/)?(?:sh|bash|zsh|dash|ksh|python[23]?|perl))\b/i;
+  /\b(?:curl|wget)\b[^\r\n|]{0,300}\|(?:[^\r\n|]{0,300}\|){0,20}[ \t]*(?:(?:\/usr\/bin\/|\/bin\/)?(?:sh|bash|zsh|dash|ksh|python[23]?|perl))\b/i;
 const SHELL_OBFUSCATION_RE =
   /\bbase64\b[^\r\n|;]{0,40}(?:-d|-D|--decode)\b|\bb64decode\b|\|\s*(?:(?:\/usr\/bin\/|\/bin\/)?(?:sh|bash|zsh|dash|ksh))\b[^\r\n;&|]{0,40}\beval\b|(?:\\x[0-9a-f]{2}){3,}|\bprintf\b[^\r\n]{0,120}\\x[0-9a-f]{2}|\bxxd\s+-r\b/i;
 
