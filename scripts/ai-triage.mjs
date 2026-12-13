@@ -4,7 +4,8 @@
  *
  * Runs via `ai-triage-reusable.yml` using only `${{ github.token }}` (`models: read`, `issues: write`, `contents: read`):
  * 1. Verifies issue is OPEN, not a PR, and authorized (`opened` requires OWNER or trusted MEMBER;
- *    `command` `/triage` relies on caller workflow authorization while still verifying open non-PR issue).
+ *    `command` `/triage` relies on caller workflow authorization while still verifying open non-PR issue;
+ *    `sweep` scans open `triage: needed` issues authored by OWNER, trusted MEMBER, or `github-actions[bot]`).
  * 2. Redacts personal OS home-directory paths BEFORE sending issue text to GitHub Models and BEFORE posting.
  * 3. Collects compact, traversal-safe repository context (source file tree + up to 3 mentioned files <= 4 KiB each).
  * 4. Calls GitHub Models (`https://models.github.ai/inference/chat/completions`) for structured JSON triage.
@@ -29,6 +30,12 @@ const MODEL_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}\/[a-z0-9][a-z0-9._-]{0,79}$/i;
 const CONTEXT_ROOTS = ['src', 'bin', 'scripts', '.github'];
 const IGNORED_DIRS = new Set(['.git', 'node_modules', '.triage-kit']);
 const EXCLUSIVE_PREFIXES = ['type: ', 'priority: ', 'effort: '];
+const PRIORITY_RANK = { P0: 0, P1: 1, P2: 2, P3: 3 };
+const FLOOR_REASON_NOTES = {
+  'fuzz-monkey': ' — lifted by Fuzz Monkey floor',
+  'bug-default': ' — lifted by bug default',
+};
+const FUZZ_MONKEY_TITLE_RE = /^(?:qaos|fuzz)\s+monkey\b/i;
 const FILE_MENTION_RE =
   /(?:^|[\s(`"'[;,])((?:\.\.?[\\/]|[A-Za-z0-9_.-]+[\\/])[A-Za-z0-9_./\\-]{1,180}(?::\d+(?::\d+)?)?)/g;
 
@@ -69,6 +76,60 @@ export function validateModelId(model) {
   return trimmed;
 }
 
+function isGithubActionsBot(resource) {
+  if (!resource || typeof resource !== 'object') return false;
+  return String(resource.user?.login || '').toLowerCase() === 'github-actions[bot]';
+}
+
+/**
+ * Returns true ONLY when an issue was authored by `github-actions[bot]` AND matches
+ * Fuzz Monkey / QAos Monkey chaos-runner markers or title prefix.
+ */
+export function isFuzzMonkeyIssue(issue) {
+  if (!isGithubActionsBot(issue)) return false;
+  const body = String(issue.body || '');
+  if (body.includes('<!-- hm-chaos-family:') || body.includes('<!-- hm-chaos-fingerprint:')) {
+    return true;
+  }
+  const title = String(issue.title || '').trimStart();
+  return FUZZ_MONKEY_TITLE_RE.test(title);
+}
+
+/**
+ * Parse `MAX_SWEEP_ISSUES` (default 5, clamped to integer 1..10).
+ */
+export function parseMaxSweepIssues(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return 5;
+  const n = Number(trimmed);
+  if (!Number.isFinite(n)) return 5;
+  return Math.min(10, Math.max(1, Math.round(n)));
+}
+
+/**
+ * Verify that a fetched issue payload belongs to `repo` (and `expectedNumber` when provided),
+ * rejecting transferred issues that redirected to another repository.
+ */
+export function isMatchingRepoIssue(issue, repo, expectedNumber = null) {
+  if (!issue || typeof issue !== 'object') return false;
+  const num = Number(issue.number);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  if (expectedNumber !== null && num !== Number(expectedNumber)) return false;
+
+  const repoLower = String(repo || '').trim().toLowerCase();
+  if (!repoLower) return false;
+
+  if (issue.url) {
+    const expectedUrl = `${GITHUB_API_BASE}/repos/${repoLower}/issues/${num}`;
+    if (String(issue.url).trim().toLowerCase() !== expectedUrl) return false;
+  }
+  if (issue.repository_url) {
+    const expectedRepoUrl = `${GITHUB_API_BASE}/repos/${repoLower}`;
+    if (String(issue.repository_url).trim().toLowerCase() !== expectedRepoUrl) return false;
+  }
+  return true;
+}
+
 function isAuthorizedActor(resource, trustedLogins) {
   if (!resource || typeof resource !== 'object') return false;
   if (resource.author_association === 'OWNER') return true;
@@ -85,6 +146,7 @@ function isAuthorizedActor(resource, trustedLogins) {
  * - `opened`: requires issue author to be `OWNER` or `MEMBER` listed in `trustedLogins`.
  * - `command`: verifies issue is open and not a PR; when `triggerComment` is supplied (via `COMMENT_ID`),
  *   also verifies the comment belongs to the issue and the commenter is `OWNER` or trusted `MEMBER`.
+ * - `sweep`: allows open non-PR issues authored by `OWNER`, trusted `MEMBER`, or `github-actions[bot]`.
  */
 export function isAuthorizedTrigger({
   issue,
@@ -106,6 +168,9 @@ export function isAuthorizedTrigger({
     }
     return true;
   }
+  if (mode === 'sweep') {
+    return isAuthorizedActor(issue, trustedLogins) || isGithubActionsBot(issue);
+  }
   if (mode !== 'opened') return false;
 
   return isAuthorizedActor(issue, trustedLogins);
@@ -119,24 +184,64 @@ function clampIceScore(raw) {
 
 /**
  * Deterministically clamp ICE scores to integers 1..5 and derive priority & effort labels.
- * - `priority: P0` only when `isP0 === true && impact === 5`
- * - Otherwise `P1` (>= 36), `P2` (18..35), `P3` (< 18)
+ * - Default (non-bug, non-Fuzz-Monkey): `priority: P0` only when `isP0 === true && impact === 5`;
+ *   otherwise `P1` (>= 36), `P2` (18..35), `P3` (< 18).
+ * - Fuzz Monkey (`isFuzzMonkey === true`): `P0` when `isP0 === true && impact >= 4`; otherwise minimum `P1`
+ *   (`priorityFloorReason = 'fuzz-monkey'` when lifted above raw ICE).
+ * - Non-Fuzz-Monkey bugs (`typeLabel === 'type: bug'`): `P0` when `isP0 === true && impact === 5`;
+ *   otherwise minimum `P1` when `impact >= 3`, minimum `P2` when `impact <= 2`
+ *   (`priorityFloorReason = 'bug-default'` when lifted above raw ICE).
  * - Effort mapped from ease: 5 -> S, 4 -> M, 3 -> L, 1..2 -> XL
  */
-export function computeIcePriority({ impact, confidence, ease, isP0 = false } = {}) {
+export function computeIcePriority({
+  impact,
+  confidence,
+  ease,
+  isP0 = false,
+  typeLabel = '',
+  isFuzzMonkey = false,
+} = {}) {
   const imp = clampIceScore(impact);
   const conf = clampIceScore(confidence);
   const ez = clampIceScore(ease);
   const ice = imp * conf * ez;
 
-  const effectiveP0 = isP0 === true && imp === 5;
-  let priorityShort = 'P3';
-  if (effectiveP0) {
-    priorityShort = 'P0';
+  const rawP0 = isP0 === true && imp === 5;
+  let rawPriorityShort = 'P3';
+  if (rawP0) {
+    rawPriorityShort = 'P0';
   } else if (ice >= 36) {
-    priorityShort = 'P1';
+    rawPriorityShort = 'P1';
   } else if (ice >= 18) {
-    priorityShort = 'P2';
+    rawPriorityShort = 'P2';
+  }
+
+  const normalizedType = typeof typeLabel === 'string' ? typeLabel.trim() : '';
+  const fuzzMonkey = isFuzzMonkey === true;
+
+  let effectiveP0 = rawP0;
+  let priorityShort = rawPriorityShort;
+  let priorityFloorReason = null;
+
+  if (fuzzMonkey) {
+    effectiveP0 = isP0 === true && imp >= 4;
+    if (effectiveP0) {
+      priorityShort = 'P0';
+    } else if (PRIORITY_RANK[priorityShort] > PRIORITY_RANK.P1) {
+      priorityShort = 'P1';
+    }
+    if (PRIORITY_RANK[priorityShort] < PRIORITY_RANK[rawPriorityShort]) {
+      priorityFloorReason = 'fuzz-monkey';
+    }
+  } else if (normalizedType === 'type: bug') {
+    effectiveP0 = isP0 === true && imp === 5;
+    if (!effectiveP0) {
+      const floor = imp >= 3 ? 'P1' : 'P2';
+      if (PRIORITY_RANK[priorityShort] > PRIORITY_RANK[floor]) {
+        priorityShort = floor;
+        priorityFloorReason = 'bug-default';
+      }
+    }
   }
 
   let effortShort = 'XL';
@@ -152,6 +257,7 @@ export function computeIcePriority({ impact, confidence, ease, isP0 = false } = 
     isP0: effectiveP0,
     priority: `priority: ${priorityShort}`,
     priorityShort,
+    priorityFloorReason,
     effort: `effort: ${effortShort}`,
     effortShort,
   };
@@ -159,7 +265,7 @@ export function computeIcePriority({ impact, confidence, ease, isP0 = false } = 
 
 /**
  * Compute label additions & removals validated strictly against `repoLabels`.
- * - Never adds conflicting exclusive labels (`type: `, `priority: `, `effort: `) if already present in `opened` mode.
+ * - Never adds conflicting exclusive labels (`type: `, `priority: `, `effort: `) if already present in `opened`/`sweep` mode.
  * - In `command` (`/triage`) mode, replaces stale exclusive labels with the newly proposed ones.
  */
 export function selectLabelsToApply({
@@ -198,7 +304,7 @@ export function selectLabelsToApply({
         toAdd.push(validTarget);
       }
     } else {
-      // `opened` mode: never overwrite or duplicate existing exclusive labels
+      // `opened` / `sweep` mode: never overwrite or duplicate existing exclusive labels
       if (existingForPrefix.length > 0) continue;
       if (validTarget && !existingSet.has(validTarget) && !toAdd.includes(validTarget)) {
         toAdd.push(validTarget);
@@ -226,7 +332,7 @@ export function selectLabelsToApply({
 
 /**
  * Select a milestone strictly from actual open milestones when the issue does not yet have an open milestone.
- * - Prefers active release milestone (non-`Backlog` open milestone) for `P0`/`P1` bugs.
+ * - Prefers active release milestone (non-`Backlog` open milestone) for Fuzz Monkey issues and `P0`/`P1` bugs.
  * - Prefers `Backlog` for features, chores, docs, tooling, perf, or P2/P3 issues.
  * - Falls back to the first open milestone if `Backlog` does not exist.
  */
@@ -235,6 +341,7 @@ export function selectMilestone({
   openMilestones = [],
   typeLabel = '',
   priorityLabel = '',
+  isFuzzMonkey = false,
 } = {}) {
   if (
     currentMilestone &&
@@ -263,7 +370,8 @@ export function selectMilestone({
   const activeRelease = releaseCandidates[0] || null;
 
   const isUrgentBug =
-    typeLabel === 'type: bug' && (priorityLabel === 'priority: P0' || priorityLabel === 'priority: P1');
+    isFuzzMonkey === true ||
+    (typeLabel === 'type: bug' && (priorityLabel === 'priority: P0' || priorityLabel === 'priority: P1'));
 
   const chosen = isUrgentBug ? activeRelease || backlog : backlog || activeRelease;
   if (!chosen) return null;
@@ -447,7 +555,7 @@ function cleanShortText(val, maxLen = 500) {
 /**
  * Strictly parse & validate the JSON response from GitHub Models against actual `repoLabels`.
  */
-export function parseModelResponse(rawContent, repoLabels = []) {
+export function parseModelResponse(rawContent, repoLabels = [], options = {}) {
   if (typeof rawContent !== 'string' || !rawContent.trim()) {
     throw new Error('Model response content is empty');
   }
@@ -461,9 +569,15 @@ export function parseModelResponse(rawContent, repoLabels = []) {
     throw new Error('Model response JSON must be an object');
   }
 
+  const { isFuzzMonkey = false, existingType = '', triggerMode = 'opened' } = options || {};
   const labelSet = new Set(repoLabels || []);
   const rawType = typeof parsed.type === 'string' ? parsed.type.trim() : '';
   const type = rawType.startsWith('type: ') && labelSet.has(rawType) ? rawType : '';
+  const normalizedExistingType =
+    typeof existingType === 'string' && existingType.trim().startsWith('type: ') ? existingType.trim() : '';
+  const mode = String(triggerMode || 'opened').trim().toLowerCase();
+  const effectiveTypeForFloor =
+    mode === 'command' ? type || normalizedExistingType : normalizedExistingType || type;
 
   const rawAreas = Array.isArray(parsed.areas)
     ? parsed.areas
@@ -486,6 +600,8 @@ export function parseModelResponse(rawContent, repoLabels = []) {
     confidence: parsed.confidence,
     ease: parsed.ease,
     isP0: parsed.is_p0 === true || parsed.isP0 === true,
+    typeLabel: effectiveTypeForFloor,
+    isFuzzMonkey: isFuzzMonkey === true,
   });
 
   const summary = cleanShortText(parsed.summary, 500);
@@ -518,6 +634,8 @@ export function formatTriageComment({
   model = DEFAULT_MODEL,
   triage,
   effectiveType = '',
+  effectivePriority = '',
+  effectiveEffort = '',
   milestone = null,
   dateStr = '',
 } = {}) {
@@ -525,9 +643,31 @@ export function formatTriageComment({
   const date = dateStr || new Date().toISOString().slice(0, 10);
   const typeDisplay = effectiveType || triage?.type || 'unclassified';
 
+  const floorNote = FLOOR_REASON_NOTES[triage?.priorityFloorReason] || '';
+
+  const appliedPriorityShort =
+    typeof effectivePriority === 'string' && effectivePriority.startsWith('priority: ')
+      ? effectivePriority.slice('priority: '.length).trim()
+      : triage.priorityShort;
+  const appliedEffortShort =
+    typeof effectiveEffort === 'string' && effectiveEffort.startsWith('effort: ')
+      ? effectiveEffort.slice('effort: '.length).trim()
+      : triage.effortShort;
+
+  const priorityPreserved = appliedPriorityShort !== triage.priorityShort;
+  const effortPreserved = appliedEffortShort !== triage.effortShort;
+
+  const priorityDisplay = priorityPreserved
+    ? `**${appliedPriorityShort}** (preserved; recommended **${triage.priorityShort}**${floorNote})`
+    : `**${triage.priorityShort}**`;
+  const effortDisplay = effortPreserved
+    ? `\`${appliedEffortShort}\` (preserved; recommended \`${triage.effortShort}\`)`
+    : `\`${triage.effortShort}\``;
+  const trailingFloorNote = priorityPreserved ? '' : floorNote;
+
   const lines = [
     AI_TRIAGE_MARKER,
-    `**Triage (${date} · Automated via GitHub Actions / GitHub Models (\`${safeModel}\`)):** type \`${typeDisplay}\`, **${triage.priorityShort}**, effort \`${triage.effortShort}\`. ICE = impact ${triage.impact} × confidence ${triage.confidence} × ease ${triage.ease} = **${triage.ice}** (P1 >= 36, P2 18-35, P3 < 18).`,
+    `**Triage (${date} · Automated via GitHub Actions / GitHub Models (\`${safeModel}\`)):** type \`${typeDisplay}\`, ${priorityDisplay}, effort ${effortDisplay}. ICE = impact ${triage.impact} × confidence ${triage.confidence} × ease ${triage.ease} = **${triage.ice}** (P1 >= 36, P2 18-35, P3 < 18)${trailingFloorNote}.`,
   ];
 
   if (triage.summary) {
@@ -571,6 +711,14 @@ export function isAuthenticAiTriageComment(comment) {
   return String(comment.body || '').trimStart().startsWith(AI_TRIAGE_MARKER);
 }
 
+function isRateLimitResponse(res, errText) {
+  if (res.status === 429) return true;
+  if (res.status !== 403) return false;
+  if (res.headers.get('x-ratelimit-remaining') === '0') return true;
+  if (res.headers.get('retry-after')) return true;
+  return /\b(?:secondary\s+)?rate\s+limit\b/i.test(errText);
+}
+
 async function ghFetchWithHeaders(token, apiPathOrUrl, opts = {}) {
   const url = apiPathOrUrl.startsWith('https://') ? apiPathOrUrl : `${GITHUB_API_BASE}${apiPathOrUrl}`;
   const res = await fetch(url, {
@@ -587,6 +735,7 @@ async function ghFetchWithHeaders(token, apiPathOrUrl, opts = {}) {
     const errText = await res.text().catch(() => '');
     const err = new Error(`GitHub API ${opts.method || 'GET'} ${url} failed (${res.status}): ${errText.slice(0, 300)}`);
     err.status = res.status;
+    err.isRateLimited = isRateLimitResponse(res, errText);
     throw err;
   }
   if (res.status === 204) return { data: null, nextUrl: null };
@@ -691,6 +840,7 @@ async function callGitHubModels(token, model, systemPrompt, userPrompt) {
     const errText = await res.text().catch(() => '');
     const err = new Error(`GitHub Models API failed (${res.status}): ${errText.slice(0, 300)}`);
     err.status = res.status;
+    err.isRateLimited = isRateLimitResponse(res, errText);
     throw err;
   }
 
@@ -702,55 +852,31 @@ async function callGitHubModels(token, model, systemPrompt, userPrompt) {
   return content;
 }
 
-export async function runCli() {
-  const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '';
-  const repo = process.env.REPO || process.env.GITHUB_REPOSITORY || '';
-  const issueNumber = Number(process.env.ISSUE_NUMBER || '0');
-  const model = validateModelId(process.env.MODEL || DEFAULT_MODEL);
-  const triggerMode = String(process.env.TRIGGER_MODE || 'opened').trim().toLowerCase();
-  const commentId = parseOptionalCommentId(process.env.COMMENT_ID);
-  const trustedLogins = parseTrustedLogins(process.env.TRUSTED_LOGINS || '');
-  const repoDir = process.env.REPO_DIR || process.cwd();
-
-  if (!token || !repo || !Number.isInteger(issueNumber) || issueNumber <= 0) {
-    throw new Error('Missing required env vars: GITHUB_TOKEN, REPO, ISSUE_NUMBER');
-  }
-  if (triggerMode !== 'opened' && triggerMode !== 'command') {
-    throw new Error(`Invalid TRIGGER_MODE: "${triggerMode}" (expected "opened" or "command")`);
-  }
-
-  const [repoOwner] = repo.split('/');
-  const issuePath = `/repos/${repo}/issues/${issueNumber}`;
-  const issue = await ghFetch(token, issuePath);
-
-  let triggerComment = null;
-  if (triggerMode === 'command' && commentId !== null) {
-    try {
-      triggerComment = await ghFetch(token, `/repos/${repo}/issues/comments/${commentId}`);
-    } catch (err) {
-      if (err?.status === 404) {
-        console.log(`[ai-triage] Trigger comment ${commentId} not found (404); skipping.`);
-        return;
-      }
-      throw err;
-    }
-  }
-
-  if (!isAuthorizedTrigger({ issue, triggerMode, trustedLogins, triggerComment })) {
+async function triageSingleIssue({
+  token,
+  repo,
+  repoOwner,
+  expectedIssueNumber,
+  issue,
+  model,
+  triggerMode,
+  labelMode,
+  trustedLogins,
+  repoDir,
+  repoLabels,
+  openMilestonesRaw,
+  allComments,
+  commentsTruncated,
+}) {
+  const issueNumber = Number(expectedIssueNumber ?? issue?.number);
+  if (!isMatchingRepoIssue(issue, repo, issueNumber)) {
     console.log(
-      `[ai-triage] Skipping #${issueNumber} (state=${issue.state}, pr=${Boolean(issue.pull_request)}, mode=${triggerMode}, assoc=${issue.author_association}).`
+      `[ai-triage] Issue #${issueNumber} does not belong to ${repo} (transferred or mismatched); aborting updates.`
     );
-    return;
+    return false;
   }
 
-  const [{ items: labelsRaw }, { items: openMilestonesRaw }, { items: allComments, truncated: commentsTruncated }] =
-    await Promise.all([
-      ghFetchPaginated(token, `/repos/${repo}/labels?per_page=100`),
-      ghFetchPaginated(token, `/repos/${repo}/milestones?state=open&per_page=100`),
-      ghFetchPaginated(token, `/repos/${repo}/issues/${issueNumber}/comments?per_page=100`),
-    ]);
-
-  const repoLabels = labelsRaw.map((l) => l.name);
+  const issuePath = `/repos/${repo}/issues/${issueNumber}`;
   const redactedTitle = redactPersonalPaths(String(issue.title || '')).text;
   const redactedBody = redactPersonalPaths(String(issue.body || '')).text;
   const repoContext = buildRepoContext(repoDir, redactedBody);
@@ -765,16 +891,34 @@ export async function runCli() {
   });
 
   const rawModelOutput = await callGitHubModels(token, model, systemPrompt, userPrompt);
-  const triage = parseModelResponse(rawModelOutput, repoLabels);
 
   // Re-fetch issue snapshot before mutations so label/milestone/assignee changes stay accurate
   const freshIssue = await ghFetch(token, issuePath);
+  if (!isMatchingRepoIssue(freshIssue, repo, issueNumber)) {
+    console.log(
+      `[ai-triage] Refetched issue #${issueNumber} no longer belongs to ${repo} (transferred); aborting updates.`
+    );
+    return false;
+  }
   if (freshIssue.pull_request || String(freshIssue.state || '').toLowerCase() !== 'open') {
     console.log(`[ai-triage] Issue #${issueNumber} is no longer open; aborting updates.`);
-    return;
+    return false;
   }
 
   const existingLabels = (freshIssue.labels || []).map((l) => (typeof l === 'string' ? l : l.name));
+  if (triggerMode === 'sweep' && !existingLabels.includes('triage: needed')) {
+    console.log(`[ai-triage] Issue #${issueNumber} no longer has "triage: needed"; skipping sweep update.`);
+    return false;
+  }
+
+  const fuzzMonkey = isFuzzMonkeyIssue(freshIssue);
+  const existingType = existingLabels.find((l) => l.startsWith('type: ')) || '';
+  const triage = parseModelResponse(rawModelOutput, repoLabels, {
+    isFuzzMonkey: fuzzMonkey,
+    existingType,
+    triggerMode: labelMode,
+  });
+
   const { toAdd, toRemove, finalLabels } = selectLabelsToApply({
     existingLabels,
     repoLabels,
@@ -782,7 +926,7 @@ export async function runCli() {
     proposedAreas: triage.areas,
     priorityLabel: triage.priority,
     effortLabel: triage.effort,
-    triggerMode,
+    triggerMode: labelMode,
   });
 
   // Add new labels before removing stale ones so a transient POST failure never strips exclusive labels
@@ -803,12 +947,14 @@ export async function runCli() {
 
   const effectiveType = finalLabels.find((l) => l.startsWith('type: ')) || triage.type;
   const effectivePriority = finalLabels.find((l) => l.startsWith('priority: ')) || triage.priority;
+  const effectiveEffort = finalLabels.find((l) => l.startsWith('effort: ')) || triage.effort;
 
   const chosenMilestone = selectMilestone({
     currentMilestone: freshIssue.milestone,
     openMilestones: openMilestonesRaw,
     typeLabel: effectiveType,
     priorityLabel: effectivePriority,
+    isFuzzMonkey: fuzzMonkey,
   });
 
   if (chosenMilestone) {
@@ -842,28 +988,13 @@ export async function runCli() {
     }
   }
 
-  // Remove `triage: needed` once priority + effort + (open milestone if repo has any) are satisfied
-  const hasPriority = finalLabels.some((l) => l.startsWith('priority: '));
-  const hasEffort = finalLabels.some((l) => l.startsWith('effort: '));
-  const hasOpenMilestone = Boolean(
-    chosenMilestone ||
-      (freshIssue.milestone && String(freshIssue.milestone.state || 'open').toLowerCase() === 'open')
-  );
-  const milestoneSatisfied = openMilestonesRaw.length === 0 || hasOpenMilestone;
-
-  if (hasPriority && hasEffort && milestoneSatisfied && finalLabels.includes('triage: needed')) {
-    try {
-      await ghFetch(token, `${issuePath}/labels/${encodeURIComponent('triage: needed')}`, { method: 'DELETE' });
-    } catch (err) {
-      if (err?.status !== 404) throw err;
-    }
-  }
-
-  // Upsert attributed AI triage comment
+  // Upsert attributed AI triage comment BEFORE removing `triage: needed` so failed comment writes remain retryable
   const commentBody = formatTriageComment({
     model,
     triage,
     effectiveType,
+    effectivePriority,
+    effectiveEffort,
     milestone: chosenMilestone || freshIssue.milestone || null,
   });
 
@@ -884,9 +1015,297 @@ export async function runCli() {
     });
   }
 
-  console.log(
-    `[ai-triage] Triaged #${issueNumber}: type=${effectiveType || 'none'}, ${triage.priority}, ${triage.effort}, ICE=${triage.ice}.`
+  // Remove `triage: needed` once priority + effort + (open milestone if repo has any) are satisfied
+  const hasPriority = finalLabels.some((l) => l.startsWith('priority: '));
+  const hasEffort = finalLabels.some((l) => l.startsWith('effort: '));
+  const hasOpenMilestone = Boolean(
+    chosenMilestone ||
+      (freshIssue.milestone && String(freshIssue.milestone.state || 'open').toLowerCase() === 'open')
   );
+  const milestoneSatisfied = openMilestonesRaw.length === 0 || hasOpenMilestone;
+
+  if (hasPriority && hasEffort && milestoneSatisfied && finalLabels.includes('triage: needed')) {
+    try {
+      await ghFetch(token, `${issuePath}/labels/${encodeURIComponent('triage: needed')}`, { method: 'DELETE' });
+    } catch (err) {
+      if (err?.status !== 404) throw err;
+    }
+  }
+
+  console.log(
+    `[ai-triage] Triaged #${issueNumber}: type=${effectiveType || 'none'}, ${effectivePriority}, ${effectiveEffort}, ICE=${triage.ice}${triage.priorityFloorReason ? `, floor=${triage.priorityFloorReason}` : ''}.`
+  );
+  return true;
+}
+
+function writeGithubOutputs(pairs) {
+  const outPath = process.env.GITHUB_OUTPUT;
+  if (!outPath) return;
+  const lines = Object.entries(pairs).map(([k, v]) => `${k}=${v}`);
+  fs.appendFileSync(outPath, `${lines.join('\n')}\n`, 'utf8');
+}
+
+export async function runCli() {
+  const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '';
+  const repo = process.env.REPO || process.env.GITHUB_REPOSITORY || '';
+  const rawIssueNumber = String(process.env.ISSUE_NUMBER || '').trim();
+  const issueNumber = rawIssueNumber ? Number(rawIssueNumber) : 0;
+  const model = validateModelId(process.env.MODEL || DEFAULT_MODEL);
+  const triggerMode = String(process.env.TRIGGER_MODE || 'opened').trim().toLowerCase();
+  const commentId = parseOptionalCommentId(process.env.COMMENT_ID);
+  const trustedLogins = parseTrustedLogins(process.env.TRUSTED_LOGINS || '');
+  const repoDir = process.env.REPO_DIR || process.cwd();
+  const sweepDiscoverOnly = String(process.env.SWEEP_DISCOVER_ONLY || '').trim() === '1';
+
+  if (triggerMode !== 'opened' && triggerMode !== 'command' && triggerMode !== 'sweep') {
+    throw new Error(`Invalid TRIGGER_MODE: "${triggerMode}" (expected "opened", "command", or "sweep")`);
+  }
+  if (!token || !repo || (triggerMode !== 'sweep' && (!Number.isInteger(issueNumber) || issueNumber <= 0))) {
+    throw new Error(
+      triggerMode === 'sweep'
+        ? 'Missing required env vars: GITHUB_TOKEN, REPO'
+        : 'Missing required env vars: GITHUB_TOKEN, REPO, ISSUE_NUMBER'
+    );
+  }
+  if (triggerMode === 'sweep' && rawIssueNumber && (!Number.isInteger(issueNumber) || issueNumber < 0)) {
+    throw new Error(`Invalid ISSUE_NUMBER for TRIGGER_MODE="sweep": "${rawIssueNumber}"`);
+  }
+
+  const [repoOwner] = repo.split('/');
+
+  if (triggerMode === 'sweep' && issueNumber === 0) {
+    const maxSweepIssues = parseMaxSweepIssues(process.env.MAX_SWEEP_ISSUES);
+    const listStartUrl = `/repos/${repo}/issues?state=open&labels=${encodeURIComponent('triage: needed')}&sort=created&direction=asc&per_page=100`;
+
+    if (sweepDiscoverOnly) {
+      const discovered = [];
+      let skippedCount = 0;
+      let nextUrl = listStartUrl;
+      for (let page = 0; page < 50 && nextUrl && discovered.length < maxSweepIssues; page++) {
+        const { data: pageItems, nextUrl: followingUrl } = await ghFetchWithHeaders(token, nextUrl);
+        nextUrl = followingUrl;
+        if (!Array.isArray(pageItems)) continue;
+
+        for (const candidate of pageItems) {
+          if (discovered.length >= maxSweepIssues) break;
+          if (!isMatchingRepoIssue(candidate, repo, candidate?.number)) continue;
+          if (!isAuthorizedTrigger({ issue: candidate, triggerMode: 'sweep', trustedLogins })) continue;
+
+          try {
+            const { items: allComments, truncated: commentsTruncated } = await ghFetchPaginated(
+              token,
+              `/repos/${repo}/issues/${candidate.number}/comments?per_page=100`
+            );
+            if (allComments.some((c) => isAuthenticAiTriageComment(c)) || commentsTruncated) {
+              skippedCount += 1;
+              continue;
+            }
+            discovered.push(Number(candidate.number));
+          } catch (err) {
+            if (err?.isRateLimited || err?.status === 429) {
+              console.error('[ai-triage] Rate limited during sweep discovery; returning partial batch.');
+              nextUrl = null;
+              break;
+            }
+            if (err?.status === 404) {
+              skippedCount += 1;
+              continue;
+            }
+            throw err;
+          }
+        }
+      }
+
+      writeGithubOutputs({
+        issues: JSON.stringify(discovered),
+        has_issues: discovered.length > 0 ? 'true' : 'false',
+      });
+      console.log(
+        `[ai-triage] Sweep discovery complete: discovered=${JSON.stringify(discovered)}, skipped=${skippedCount}, max=${maxSweepIssues}.`
+      );
+      return;
+    }
+
+    const [{ items: labelsRaw }, { items: openMilestonesRaw }] = await Promise.all([
+      ghFetchPaginated(token, `/repos/${repo}/labels?per_page=100`),
+      ghFetchPaginated(token, `/repos/${repo}/milestones?state=open&per_page=100`),
+    ]);
+    const repoLabels = labelsRaw.map((l) => l.name);
+
+    let attemptedCount = 0;
+    let triagedCount = 0;
+    let skippedCount = 0;
+    let rateLimited = false;
+    const failures = [];
+
+    let nextUrl = listStartUrl;
+    for (let page = 0; page < 50 && nextUrl && attemptedCount < maxSweepIssues && !rateLimited; page++) {
+      let pageItems;
+      try {
+        const pageRes = await ghFetchWithHeaders(token, nextUrl);
+        pageItems = pageRes.data;
+        nextUrl = pageRes.nextUrl;
+      } catch (err) {
+        if (err?.isRateLimited || err?.status === 429) {
+          failures.push(`list: ${err?.message || err}`);
+          console.error('[ai-triage] Rate limited while listing sweep candidates; stopping.');
+          rateLimited = true;
+          break;
+        }
+        throw err;
+      }
+      if (!Array.isArray(pageItems)) continue;
+
+      for (const candidate of pageItems) {
+        if (attemptedCount >= maxSweepIssues || rateLimited) break;
+        if (!isMatchingRepoIssue(candidate, repo, candidate?.number)) continue;
+        if (!isAuthorizedTrigger({ issue: candidate, triggerMode: 'sweep', trustedLogins })) continue;
+
+        const candidateNum = Number(candidate.number);
+        try {
+          const { items: allComments, truncated: commentsTruncated } = await ghFetchPaginated(
+            token,
+            `/repos/${repo}/issues/${candidateNum}/comments?per_page=100`
+          );
+          if (allComments.some((c) => isAuthenticAiTriageComment(c))) {
+            skippedCount += 1;
+            console.log(`[ai-triage] Sweep skipping #${candidateNum} (already has authentic AI triage comment).`);
+            continue;
+          }
+          if (commentsTruncated) {
+            skippedCount += 1;
+            console.log(`[ai-triage] Sweep skipping #${candidateNum} (comment pagination reached limit).`);
+            continue;
+          }
+
+          // Refresh issue immediately before inference so stale titles/bodies or removed `triage: needed` are not sent
+          const currentIssue = await ghFetch(token, `/repos/${repo}/issues/${candidateNum}`);
+          if (
+            !isMatchingRepoIssue(currentIssue, repo, candidateNum) ||
+            !isAuthorizedTrigger({ issue: currentIssue, triggerMode: 'sweep', trustedLogins })
+          ) {
+            skippedCount += 1;
+            console.log(`[ai-triage] Sweep skipping #${candidateNum} (no longer eligible after refresh).`);
+            continue;
+          }
+          const currentLabels = (currentIssue.labels || []).map((l) => (typeof l === 'string' ? l : l.name));
+          if (!currentLabels.includes('triage: needed')) {
+            skippedCount += 1;
+            console.log(`[ai-triage] Sweep skipping #${candidateNum} ("triage: needed" already removed).`);
+            continue;
+          }
+
+          // Count every inference attempt against maxSweepIssues so repeated failures cannot exceed quota
+          attemptedCount += 1;
+          const triaged = await triageSingleIssue({
+            token,
+            repo,
+            repoOwner,
+            expectedIssueNumber: candidateNum,
+            issue: currentIssue,
+            model,
+            triggerMode: 'sweep',
+            labelMode: 'opened',
+            trustedLogins,
+            repoDir,
+            repoLabels,
+            openMilestonesRaw,
+            allComments,
+            commentsTruncated,
+          });
+          if (triaged) triagedCount += 1;
+          else skippedCount += 1;
+        } catch (err) {
+          failures.push(`#${candidateNum}: ${err?.message || err}`);
+          console.error(`[ai-triage] Sweep failed on #${candidateNum}: ${err?.message || err}`);
+          if (err?.isRateLimited || err?.status === 429) {
+            console.error('[ai-triage] Rate limited; stopping remaining sweep candidates.');
+            rateLimited = true;
+            break;
+          }
+        }
+      }
+    }
+
+    console.log(
+      `[ai-triage] Sweep complete: attempted=${attemptedCount}, triaged=${triagedCount}, skipped=${skippedCount}, failed=${failures.length}, max=${maxSweepIssues}.`
+    );
+    if (failures.length > 0) {
+      throw new Error(`Sweep encountered ${failures.length} failure(s): ${failures.join('; ')}`);
+    }
+    return;
+  }
+
+  const issuePath = `/repos/${repo}/issues/${issueNumber}`;
+  const issue = await ghFetch(token, issuePath);
+  if (!isMatchingRepoIssue(issue, repo, issueNumber)) {
+    console.log(`[ai-triage] Issue #${issueNumber} does not belong to ${repo} (transferred); skipping.`);
+    return;
+  }
+
+  let triggerComment = null;
+  if (triggerMode === 'command' && commentId !== null) {
+    try {
+      triggerComment = await ghFetch(token, `/repos/${repo}/issues/comments/${commentId}`);
+    } catch (err) {
+      if (err?.status === 404) {
+        console.log(`[ai-triage] Trigger comment ${commentId} not found (404); skipping.`);
+        return;
+      }
+      throw err;
+    }
+  }
+
+  if (!isAuthorizedTrigger({ issue, triggerMode, trustedLogins, triggerComment })) {
+    console.log(
+      `[ai-triage] Skipping #${issueNumber} (state=${issue.state}, pr=${Boolean(issue.pull_request)}, mode=${triggerMode}, assoc=${issue.author_association}).`
+    );
+    return;
+  }
+
+  if (triggerMode === 'sweep') {
+    const issueLabels = (issue.labels || []).map((l) => (typeof l === 'string' ? l : l.name));
+    if (!issueLabels.includes('triage: needed')) {
+      console.log(`[ai-triage] Sweep skipping #${issueNumber} ("triage: needed" already removed).`);
+      return;
+    }
+  }
+
+  const [{ items: labelsRaw }, { items: openMilestonesRaw }, { items: allComments, truncated: commentsTruncated }] =
+    await Promise.all([
+      ghFetchPaginated(token, `/repos/${repo}/labels?per_page=100`),
+      ghFetchPaginated(token, `/repos/${repo}/milestones?state=open&per_page=100`),
+      ghFetchPaginated(token, `/repos/${repo}/issues/${issueNumber}/comments?per_page=100`),
+    ]);
+
+  if (triggerMode === 'sweep') {
+    if (allComments.some((c) => isAuthenticAiTriageComment(c))) {
+      console.log(`[ai-triage] Sweep skipping #${issueNumber} (already has authentic AI triage comment).`);
+      return;
+    }
+    if (commentsTruncated) {
+      console.log(`[ai-triage] Sweep skipping #${issueNumber} (comment pagination reached limit).`);
+      return;
+    }
+  }
+
+  const repoLabels = labelsRaw.map((l) => l.name);
+  await triageSingleIssue({
+    token,
+    repo,
+    repoOwner,
+    expectedIssueNumber: issueNumber,
+    issue,
+    model,
+    triggerMode,
+    labelMode: triggerMode === 'sweep' ? 'opened' : triggerMode,
+    trustedLogins,
+    repoDir,
+    repoLabels,
+    openMilestonesRaw,
+    allComments,
+    commentsTruncated,
+  });
 }
 
 const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
