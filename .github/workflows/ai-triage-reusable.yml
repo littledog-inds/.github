@@ -4,9 +4,10 @@ on:
   workflow_call:
     inputs:
       issue_number:
-        description: Issue number to triage
-        required: true
+        description: Issue number to triage (required for 'opened' and 'command' modes; omit or leave empty for 'sweep')
+        required: false
         type: string
+        default: ''
       helper_ref:
         description: Immutable 40-char commit SHA of littledog-inds/.github to check out scripts/ai-triage.mjs from
         required: true
@@ -17,7 +18,7 @@ on:
         type: string
         default: 'openai/gpt-4.1-mini'
       trigger_mode:
-        description: Trigger mode ('opened' or 'command')
+        description: Trigger mode ('opened', 'command', or 'sweep')
         required: false
         type: string
         default: 'opened'
@@ -31,6 +32,11 @@ on:
         required: false
         type: string
         default: 'ookla-ariel-ride'
+      max_sweep_issues:
+        description: Maximum number of open triage:needed issues to triage per 'sweep' run (clamped 1..10)
+        required: false
+        type: string
+        default: '5'
 
 permissions:
   contents: read
@@ -39,23 +45,38 @@ permissions:
 
 jobs:
   triage:
+    if: ${{ inputs.trigger_mode != 'sweep' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
-      group: reusable-ai-triage-${{ github.repository }}-${{ inputs.issue_number }}
+      group: reusable-ai-triage-${{ github.repository }}-${{ inputs.issue_number || inputs.trigger_mode }}
       cancel-in-progress: false
     steps:
-      - name: Validate pinned helper commit SHA
+      - name: Validate inputs and pinned helper commit SHA
         id: ref
         shell: bash
         env:
           HELPER_REF: ${{ inputs.helper_ref }}
+          TRIGGER_MODE: ${{ inputs.trigger_mode }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
         run: |
           set -euo pipefail
           if [[ ! "$HELPER_REF" =~ ^[0-9a-f]{40}$ ]]; then
             echo "helper_ref must be a full 40-character lowercase commit SHA of littledog-inds/.github" >&2
             exit 1
           fi
+          case "$TRIGGER_MODE" in
+            opened|command)
+              if [[ ! "$ISSUE_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+                echo "issue_number must be a positive integer when trigger_mode is '$TRIGGER_MODE'" >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "trigger_mode must be 'opened', 'command', or 'sweep'" >&2
+              exit 1
+              ;;
+          esac
           printf 'rev=%s\n' "$HELPER_REF" >> "$GITHUB_OUTPUT"
 
       - name: Checkout caller repository
@@ -87,6 +108,115 @@ jobs:
           MODEL: ${{ inputs.model }}
           TRIGGER_MODE: ${{ inputs.trigger_mode }}
           COMMENT_ID: ${{ inputs.comment_id }}
+          TRUSTED_LOGINS: ${{ inputs.trusted_logins }}
+          REPO_DIR: ${{ github.workspace }}
+        run: node "${GITHUB_WORKSPACE}/.triage-kit/scripts/ai-triage.mjs"
+
+  sweep_discover:
+    if: ${{ inputs.trigger_mode == 'sweep' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: reusable-ai-triage-${{ github.repository }}-sweep
+      cancel-in-progress: false
+    outputs:
+      rev: ${{ steps.ref.outputs.rev }}
+      issues: ${{ steps.discover.outputs.issues }}
+      has_issues: ${{ steps.discover.outputs.has_issues }}
+    steps:
+      - name: Validate sweep inputs and pinned helper commit SHA
+        id: ref
+        shell: bash
+        env:
+          HELPER_REF: ${{ inputs.helper_ref }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+          MAX_SWEEP_ISSUES: ${{ inputs.max_sweep_issues }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$HELPER_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "helper_ref must be a full 40-character lowercase commit SHA of littledog-inds/.github" >&2
+            exit 1
+          fi
+          if [[ -n "$ISSUE_NUMBER" && "$ISSUE_NUMBER" != "0" ]]; then
+            echo "issue_number must be empty or '0' when trigger_mode is 'sweep'" >&2
+            exit 1
+          fi
+          if [[ -n "$MAX_SWEEP_ISSUES" && ! "$MAX_SWEEP_ISSUES" =~ ^[0-9]+$ ]]; then
+            echo "max_sweep_issues must be a non-negative integer" >&2
+            exit 1
+          fi
+          printf 'rev=%s\n' "$HELPER_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout shared triage helper at pinned commit SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: littledog-inds/.github
+          ref: ${{ steps.ref.outputs.rev }}
+          path: .triage-kit
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Discover eligible triage:needed issues
+        id: discover
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ''
+          MODEL: ${{ inputs.model }}
+          TRIGGER_MODE: sweep
+          TRUSTED_LOGINS: ${{ inputs.trusted_logins }}
+          MAX_SWEEP_ISSUES: ${{ inputs.max_sweep_issues }}
+          SWEEP_DISCOVER_ONLY: '1'
+        run: node "${GITHUB_WORKSPACE}/.triage-kit/scripts/ai-triage.mjs"
+
+  sweep_triage:
+    needs: sweep_discover
+    if: ${{ inputs.trigger_mode == 'sweep' && needs.sweep_discover.outputs.has_issues == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        issue_number: ${{ fromJSON(needs.sweep_discover.outputs.issues) }}
+    concurrency:
+      group: reusable-ai-triage-${{ github.repository }}-${{ matrix.issue_number }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout caller repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout shared triage helper at pinned commit SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: littledog-inds/.github
+          ref: ${{ needs.sweep_discover.outputs.rev }}
+          path: .triage-kit
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Run GitHub Models AI triage for swept issue
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ matrix.issue_number }}
+          MODEL: ${{ inputs.model }}
+          TRIGGER_MODE: sweep
           TRUSTED_LOGINS: ${{ inputs.trusted_logins }}
           REPO_DIR: ${{ github.workspace }}
         run: node "${GITHUB_WORKSPACE}/.triage-kit/scripts/ai-triage.mjs"
