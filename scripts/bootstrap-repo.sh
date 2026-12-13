@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Sync universal triage labels (and optional area:* labels / caller workflow) to any GitHub repo.
-# Usage: bash ./scripts/bootstrap-repo.sh <owner/repo> [--write-workflow <path>] [area1,area2 ...]
+# Sync universal triage labels, optionally prune unused overlapping GitHub defaults,
+# and (optionally) sync area:* labels / caller workflow to any GitHub repo.
+# Usage: bash ./scripts/bootstrap-repo.sh <[host/]owner/repo> [--prune-defaults] [--write-workflow <path>] [area1,area2 ...]
 
 if [ "$#" -lt 1 ]; then
-  echo "Usage: $0 <owner/repo> [--write-workflow <path>] [area1 area2 ...]" >&2
+  echo "Usage: $0 <[host/]owner/repo> [--prune-defaults] [--write-workflow <path>] [area1 area2 ...]" >&2
   exit 2
 fi
 
@@ -13,12 +14,17 @@ REPO="$1"
 shift
 
 WORKFLOW_OUT=""
+PRUNE_DEFAULTS=0
 RAW_AREAS=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --prune-defaults)
+      PRUNE_DEFAULTS=1
+      shift
+      ;;
     --write-workflow)
-      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
-        echo "Error: --write-workflow requires a file path." >&2
+      if [ "$#" -lt 2 ] || [ -z "$2" ] || [[ "$2" == -* ]]; then
+        echo "Error: --write-workflow requires a file path (prefix dash-leading paths with ./, e.g. --write-workflow ./-triage.yml)." >&2
         exit 2
       fi
       WORKFLOW_OUT="$2"
@@ -39,6 +45,22 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+IFS='/' read -r -a REPO_PARTS <<< "$REPO"
+REPO_HOST=""
+REPO_OWNER=""
+REPO_NAME=""
+if [ "${#REPO_PARTS[@]}" -eq 2 ] && [ -n "${REPO_PARTS[0]}" ] && [ -n "${REPO_PARTS[1]}" ]; then
+  REPO_OWNER="${REPO_PARTS[0]}"
+  REPO_NAME="${REPO_PARTS[1]}"
+elif [ "${#REPO_PARTS[@]}" -eq 3 ] && [ -n "${REPO_PARTS[0]}" ] && [ -n "${REPO_PARTS[1]}" ] && [ -n "${REPO_PARTS[2]}" ]; then
+  REPO_HOST="${REPO_PARTS[0]}"
+  REPO_OWNER="${REPO_PARTS[1]}"
+  REPO_NAME="${REPO_PARTS[2]}"
+else
+  echo "Error: invalid repo '${REPO}'. Expected [HOST/]OWNER/NAME." >&2
+  exit 2
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LABELS_FILE="${SCRIPT_DIR}/../labels.json"
 
@@ -53,6 +75,101 @@ while IFS= read -r row; do
   count=$((count + 1))
 done <<< "$label_rows"
 echo "Synced ${count} universal labels to ${REPO}."
+
+stock_default_spec() {
+  case "$1" in
+    bug)           printf '%s\t%s\n' "d73a4a" "Something isn't working" ;;
+    enhancement)   printf '%s\t%s\n' "a2eeef" "New feature or request" ;;
+    documentation) printf '%s\t%s\n' "0075ca" "Improvements or additions to documentation" ;;
+    duplicate)     printf '%s\t%s\n' "cfd3d7" "This issue or pull request already exists" ;;
+    wontfix)       printf '%s\t%s\n' "ffffff" "This will not be worked on" ;;
+    invalid)       printf '%s\t%s\n' "e4e669" "This doesn't seem right" ;;
+    question)      printf '%s\t%s\n' "d876e3" "Further information is requested" ;;
+    *) return 1 ;;
+  esac
+}
+
+if [ "$PRUNE_DEFAULTS" -eq 1 ]; then
+  GQL_QUERY='query($owner: String!, $name: String!, $label: String!) {
+    repository(owner: $owner, name: $name) {
+      hasDiscussionsEnabled
+      label(name: $label) {
+        id
+        name
+        isDefault
+        color
+        description
+        issues { totalCount }
+        pullRequests { totalCount }
+      }
+    }
+  }'
+  GQL_DELETE='mutation($id: ID!) {
+    deleteLabel(input: { id: $id }) {
+      clientMutationId
+    }
+  }'
+  API_ARGS=(api graphql)
+  if [ -n "$REPO_HOST" ]; then
+    API_ARGS+=(--hostname "$REPO_HOST")
+  fi
+
+  pruned=0
+  skipped=()
+  for def in bug enhancement documentation duplicate wontfix invalid question; do
+    payload="$(jq -nc --arg q "$GQL_QUERY" --arg o "$REPO_OWNER" --arg n "$REPO_NAME" --arg l "$def" \
+      '{query: $q, variables: {owner: $o, name: $n, label: $l}}')"
+    gql_out="$(printf '%s' "$payload" | gh "${API_ARGS[@]}" --input -)"
+
+    has_disc="$(printf '%s' "$gql_out" | jq -r '.data.repository.hasDiscussionsEnabled // false' | tr -d '\r')"
+    if [ "$has_disc" = "true" ]; then
+      echo "Warning: skipped default-label pruning on ${REPO}: Discussions are enabled (verify label usage manually)." >&2
+      break
+    fi
+
+    exists="$(printf '%s' "$gql_out" | jq -r '.data.repository.label != null' | tr -d '\r')"
+    [ "$exists" = "true" ] || continue
+
+    spec="$(stock_default_spec "$def")"
+    exp_color="${spec%%	*}"
+    exp_desc="${spec#*	}"
+
+    lbl_id="$(printf '%s' "$gql_out" | jq -r '.data.repository.label.id' | tr -d '\r')"
+    is_def="$(printf '%s' "$gql_out" | jq -r '.data.repository.label.isDefault' | tr -d '\r')"
+    got_color="$(printf '%s' "$gql_out" | jq -r '.data.repository.label.color | ascii_downcase' | tr -d '\r')"
+    got_desc="$(printf '%s' "$gql_out" | jq -r '.data.repository.label.description // ""' | tr -d '\r')"
+    if [ "$is_def" != "true" ] || [ "$got_color" != "$exp_color" ] || [ "$got_desc" != "$exp_desc" ]; then
+      skipped+=("${def} (customized)")
+      continue
+    fi
+
+    uses="$(printf '%s' "$gql_out" | jq -r '(.data.repository.label.issues.totalCount // 0) + (.data.repository.label.pullRequests.totalCount // 0)' | tr -d '\r')"
+    if [ "${uses:-0}" -gt 0 ]; then
+      skipped+=("${def} (${uses} issue/PR ref(s))")
+      continue
+    fi
+
+    del_payload="$(jq -nc --arg q "$GQL_DELETE" --arg id "$lbl_id" '{query: $q, variables: {id: $id}}')"
+    del_out=""
+    if del_out="$(printf '%s' "$del_payload" | gh "${API_ARGS[@]}" --input - 2>&1)"; then
+      pruned=$((pruned + 1))
+      continue
+    fi
+    # Treat confirmed NOT_FOUND on this exact label ID as an idempotent concurrent removal; propagate other failures.
+    if printf '%s' "$del_out" | grep -Eq '"type"[[:space:]]*:[[:space:]]*"NOT_FOUND"|Could not resolve to a node with the global id'; then
+      continue
+    fi
+    echo "Error: deleteLabel for '${def}' (${lbl_id}) on ${REPO} failed: ${del_out}" >&2
+    exit 1
+  done
+
+  if [ "$pruned" -gt 0 ]; then
+    echo "Pruned ${pruned} unused overlapping GitHub default label(s) from ${REPO}."
+  fi
+  if [ "${#skipped[@]}" -gt 0 ]; then
+    echo "Warning: skipped default label(s) on ${REPO} (migrate or verify manually): ${skipped[*]}" >&2
+  fi
+fi
 
 area_count=0
 for raw in "${RAW_AREAS[@]:-}"; do
@@ -79,7 +196,8 @@ if [ -n "$WORKFLOW_OUT" ]; then
     echo "Error: failed to resolve 40-char commit SHA for littledog-inds/.github main branch." >&2
     exit 1
   fi
-  mkdir -p "$(dirname "$WORKFLOW_OUT")"
+  [[ "$WORKFLOW_OUT" == -* ]] && WORKFLOW_OUT="./${WORKFLOW_OUT}"
+  mkdir -p -- "$(dirname -- "$WORKFLOW_OUT")"
   cat > "$WORKFLOW_OUT" <<EOF
 name: Triage
 
