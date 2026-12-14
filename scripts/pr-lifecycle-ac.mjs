@@ -77,7 +77,9 @@ const HASH_16_RE = /^[0-9a-f]{16}$/i;
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const RELEASE_BRANCH_RE = /^(?:release\/|release-please--)/i;
 const RELEASE_TITLE_RE = /^(?:chore\(release\)|release)(?:\([^)]*\))?:\s*v?\d+\.\d+\.\d+/i;
-const TEST_FILE_RE = /(?:^|\/)(?:test|tests|__tests__|spec)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/i;
+const TEST_DIR_RE = /(?:^|\/)(?:test|tests|__tests__|spec)\//i;
+const TEST_EXT_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$/i;
+const isTestFile = (filename) => TEST_DIR_RE.test(filename) || TEST_EXT_RE.test(filename);
 const LOW_PRIORITY_DIFF_RE =
   /(?:^|\/)(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|go\.sum)$|\.min\.[cm]?js$/i;
 const TRUSTED_RELEASE_ASSOCS = new Set(['OWNER', 'MEMBER']);
@@ -614,7 +616,7 @@ export function buildBoundedPrDiff(files = [], { maxBytes = MAX_DIFF_BYTES, extr
     if (!rawFilename) continue;
     const safeFilename = redactForInference(rawFilename, extraTokens);
     changedFiles.push(safeFilename);
-    if (TEST_FILE_RE.test(rawFilename)) changedTests.push(safeFilename);
+    if (isTestFile(rawFilename)) changedTests.push(safeFilename);
     if (LOW_PRIORITY_DIFF_RE.test(rawFilename)) deferred.push({ ...file, _safeFilename: safeFilename });
     else prioritized.push({ ...file, _safeFilename: safeFilename });
   }
@@ -676,7 +678,7 @@ export function sanitizeCellText(val, maxLen = 220) {
   sanitized = redactForInference(sanitized)
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/\|/g, '\\|')
+    .replace(/\|/g, '&#124;')
     .replace(/`+/g, '')
     .replace(/(^|[\s([{"'])@([a-z0-9])/gi, '$1@\u200b$2')
     .replace(/\s+/g, ' ')

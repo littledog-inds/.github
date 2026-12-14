@@ -1018,7 +1018,7 @@ test('reusable workflows maintain least-privilege permissions, SHA pinning, and 
 test('evaluateWithJev, evaluateWithGitHubModels, formatCheckoffWarningComment, and sanitizeCellText cover edge cases', async () => {
   assert.equal(
     sanitizeCellText('a | b `code` @user [link](https://example.com) <b>hi</b>'),
-    'a \\| b code @\u200buser link hi'
+    'a &#124; b code @\u200buser link hi'
   );
   const warn = formatCheckoffWarningComment({
     prNumber: 9,
