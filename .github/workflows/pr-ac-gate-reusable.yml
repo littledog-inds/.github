@@ -1,0 +1,103 @@
+name: Reusable PR Lifecycle & Independent AC Gate
+
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        description: Pull request number to evaluate
+        required: true
+        type: string
+      helper_ref:
+        description: Immutable 40-char commit SHA of littledog-inds/.github to check out scripts/pr-lifecycle-ac.mjs from
+        required: true
+        type: string
+      enforce_lifecycle:
+        description: Fail when closing issue link or linked issue triage metadata is missing
+        required: false
+        type: boolean
+        default: true
+      enforce_ac:
+        description: Fail when any acceptance criterion fails independent evaluation
+        required: false
+        type: boolean
+        default: false
+      exempt_authors:
+        description: Comma-separated bot logins exempt from lifecycle and AC checks
+        required: false
+        type: string
+        default: 'dependabot[bot],renovate[bot],github-actions[bot]'
+      waiver_label:
+        description: PR label that waives lifecycle and AC gate failures
+        required: false
+        type: string
+        default: 'ac: waived'
+      model:
+        description: Fallback GitHub Models model ID when typesafe_api_key is omitted
+        required: false
+        type: string
+        default: 'openai/gpt-4.1-mini'
+    secrets:
+      typesafe_api_key:
+        description: Optional TypeSafe Jev API key for primary calibrated AC evaluation
+        required: false
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: write
+  models: read
+
+jobs:
+  pr-ac-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: reusable-pr-ac-gate-${{ github.repository }}-${{ inputs.pr_number }}
+      cancel-in-progress: true
+    steps:
+      - name: Validate inputs and pinned helper commit SHA
+        id: ref
+        shell: bash
+        env:
+          HELPER_REF: ${{ inputs.helper_ref }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$HELPER_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "helper_ref must be a full 40-character lowercase commit SHA of littledog-inds/.github" >&2
+            exit 1
+          fi
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "pr_number must be a positive integer" >&2
+            exit 1
+          fi
+          printf 'rev=%s\n' "$HELPER_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout shared AC gate helper at pinned commit SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: littledog-inds/.github
+          ref: ${{ steps.ref.outputs.rev }}
+          path: .ac-gate-kit
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Run PR lifecycle and independent AC gate
+        env:
+          MODE: gate
+          GITHUB_TOKEN: ${{ github.token }}
+          TYPESAFE_API_KEY: ${{ secrets.typesafe_api_key }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          ENFORCE_LIFECYCLE: ${{ inputs.enforce_lifecycle }}
+          ENFORCE_AC: ${{ inputs.enforce_ac }}
+          EXEMPT_AUTHORS: ${{ inputs.exempt_authors }}
+          WAIVER_LABEL: ${{ inputs.waiver_label }}
+          MODEL: ${{ inputs.model }}
+        run: node "${GITHUB_WORKSPACE}/.ac-gate-kit/scripts/pr-lifecycle-ac.mjs"
