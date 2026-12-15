@@ -352,5 +352,5 @@ test('uses derived /api/graphql on GitHub Enterprise Server when graphqlUrl is o
     fetchImpl,
     warn: () => {},
   });
-  assert.ok(seen.includes('https://ghe.example.com/api/graphql'));
+  assert.ok(seen.some((u) => u === 'https://ghe.example.com/api/graphql'));
 });

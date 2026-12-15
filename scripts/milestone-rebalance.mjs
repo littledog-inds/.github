@@ -199,9 +199,14 @@ export function readBudgetConfigSafe(budgetPath, opts = {}) {
     targetPath = path.resolve(budgetPath);
   }
 
-  let stat;
+  const openFlags =
+    fs.constants.O_RDONLY |
+    (fs.constants.O_NOFOLLOW ?? 0) |
+    (fs.constants.O_NONBLOCK ?? 0) |
+    (fs.constants.O_NOCTTY ?? 0);
+  let fd;
   try {
-    stat = fs.lstatSync(targetPath);
+    fd = fs.openSync(targetPath, openFlags);
   } catch (err) {
     if (err && err.code === 'ENOENT') {
       if (requireExists) {
@@ -210,17 +215,41 @@ export function readBudgetConfigSafe(budgetPath, opts = {}) {
       log(`[milestone-rebalance] No ${budgetPath} found; using default budget config.`);
       return { config: loadBudgetConfig({}), source: 'default' };
     }
+    if (err && (err.code === 'ELOOP' || err.code === 'ENXIO')) {
+      throw new Error(`Budget config must be a regular non-symlink file: "${budgetPath}"`);
+    }
     throw err;
   }
 
-  if (stat.isSymbolicLink() || !stat.isFile()) {
-    throw new Error(`Budget config must be a regular non-symlink file: "${budgetPath}"`);
+  let raw;
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error(`Budget config must be a regular non-symlink file: "${budgetPath}"`);
+    }
+    if (!fs.constants.O_NOFOLLOW) {
+      const lst = fs.lstatSync(targetPath);
+      if (lst.isSymbolicLink() || !lst.isFile() || lst.dev !== stat.dev || lst.ino !== stat.ino) {
+        throw new Error(`Budget config must be a regular non-symlink file: "${budgetPath}"`);
+      }
+    }
+    if (stat.size > MAX_BUDGET_BYTES) {
+      throw new Error(`Budget config exceeds maximum size (${MAX_BUDGET_BYTES} bytes): "${budgetPath}"`);
+    }
+    const buf = Buffer.allocUnsafe(MAX_BUDGET_BYTES + 1);
+    let total = 0;
+    while (total <= MAX_BUDGET_BYTES) {
+      const n = fs.readSync(fd, buf, total, buf.length - total, null);
+      if (n === 0) break;
+      total += n;
+    }
+    if (total > MAX_BUDGET_BYTES) {
+      throw new Error(`Budget config exceeds maximum size (${MAX_BUDGET_BYTES} bytes): "${budgetPath}"`);
+    }
+    raw = buf.subarray(0, total).toString('utf8');
+  } finally {
+    fs.closeSync(fd);
   }
-  if (stat.size > MAX_BUDGET_BYTES) {
-    throw new Error(`Budget config exceeds maximum size (${MAX_BUDGET_BYTES} bytes): "${budgetPath}"`);
-  }
-
-  const raw = fs.readFileSync(targetPath, 'utf8');
   return { config: loadBudgetConfig(raw), source: targetPath };
 }
 
@@ -1954,7 +1983,7 @@ export function renderProposalMarkdown(plan, state, config = DEFAULT_BUDGET_CONF
   const digest = computePlanDigest(baseEmbedded);
   const embedded = { digest, ...baseEmbedded };
 
-  const safeEmbeddedJson = JSON.stringify(embedded).replace(/-->/g, '--\\u003e');
+  const safeEmbeddedJson = JSON.stringify(embedded).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
   const headerLines = [
     PROPOSAL_MARKER,
     `${PROPOSAL_PLAN_PREFIX}${safeEmbeddedJson}${PROPOSAL_PLAN_SUFFIX}`,
