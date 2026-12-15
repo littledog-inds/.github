@@ -1,40 +1,35 @@
 # Littledog Industries — Copilot Code Review Instructions
 
-These instructions apply to `littledog-inds/.github` and serve as the organization baseline for GitHub Actions workflows, repository automation, and issue/PR hygiene across `littledog-inds`.
+Org baseline for `littledog-inds/.github` workflows, automation scripts, and issue/PR hygiene across `littledog-inds`.
 
 ## Review Focus (High Signal Only)
 
-- Prioritize concrete security, privilege-escalation, supply-chain, data-integrity, and runtime correctness bugs.
-- Skip style, formatting, or lint nitpicks already enforced by `actionlint`, `zizmor`, and unit tests (`node --test`).
-- Do not suggest adding unpinned actions, broad token scopes, or third-party runtime dependencies.
+- Flag concrete security, privilege-escalation, supply-chain, data-integrity, and runtime correctness bugs.
+- Skip style/formatting nitpicks already enforced by `actionlint`, `zizmor`, and unit tests (`node --test`).
+- Never recommend unpinned actions, broad token scopes, or external runtime dependencies.
 
 ## GitHub Actions Supply-Chain & Secrets
 
-- **Immutable SHA pinning:** Every third-party Action (`uses: owner/repo@<sha>`) and every reusable workflow (`uses: littledog-inds/.github/.github/workflows/<name>.yml@<sha>`) MUST be pinned to a full 40-character commit SHA with a trailing version comment (for example, `# v7.0.1`). Flag mutable tags (`@v4`, `@main`, `@latest`) and short SHAs.
-- **No `secrets: inherit`:** Forbid `secrets: inherit` on `workflow_call` callers. Pass only explicitly declared secrets to reusable workflows, and ensure callers never forward secrets to untrusted forks.
-- **Pinned tool downloads:** Any binary downloaded in a `run:` step (such as `actionlint` or `zizmor`) must pin an exact version and verify its SHA-256 checksum before execution.
+- **Immutable SHA pinning:** Every remote Action (`owner/repo@<sha>`) and remote reusable workflow (`owner/repo/.github/workflows/<name>.yml@<sha>`) MUST pin a full 40-char commit SHA with a version comment (`# v7.0.1`). Flag mutable tags (`@v4`, `@main`) and short SHAs. Local calls (`./.github/workflows/...`) are exempt because they inherit the caller commit.
+- **No `secrets: inherit`:** Forbid `secrets: inherit` on `workflow_call` callers. Pass only explicitly declared secrets and never forward secrets to untrusted forks.
+- **Pinned tool downloads:** Any binary fetched in `run:` (e.g., `actionlint`, `zizmor`) must pin an exact version and verify its SHA-256 checksum before execution.
 
 ## Permissions, Timeouts & Checkout Hygiene
 
-- **Least-privilege permissions:** Require minimal top-level `permissions: {}` (or `contents: read` when every job needs read-only checkout) and declare write scopes strictly on the specific job that requires them. Flag top-level `write-all` or unnecessary `write` scopes.
-- **Explicit job timeouts:** Every job MUST specify `timeout-minutes` appropriate to its workload (typically `5`–`15` for lint/test/triage jobs) to prevent hung runners from consuming minutes or holding concurrency slots.
-- **Checkout credentials:** Every `actions/checkout` step MUST set `persist-credentials: false` unless a subsequent step explicitly pushes with that token (in which case flag if a scoped credential helper or least-privilege token should be used instead).
-- **Concurrency:** Workflows triggered by `pull_request` should define a `concurrency` group with `cancel-in-progress: ${{ github.event_name == 'pull_request' }}` (never cancel `push` to `main` or `merge_group` runs).
+- **Least privilege:** Set minimal top-level `permissions: {}` (or `contents: read` when all jobs need read-only checkout) and declare write scopes only on the specific job that needs them.
+- **Explicit timeouts:** Every runner job (`runs-on:`) MUST declare `timeout-minutes` (typically `5`–`15` for lint/test/triage). Do not add `timeout-minutes` to reusable-workflow caller jobs (`jobs.<id>.uses`), which GitHub Actions rejects.
+- **Checkout credentials:** Set `persist-credentials: false` on every `actions/checkout` unless a step intentionally pushes with that token.
+- **Concurrency:** `pull_request` workflows should set `cancel-in-progress: ${{ github.event_name == 'pull_request' }}` without cancelling `push` to `main` or `merge_group`.
 
-## Privileged Trigger Guards (`pull_request_target` / `workflow_run`)
+## Privileged Triggers (`pull_request_target` / `workflow_run`)
 
-- **No untrusted head execution:** Workflows using `pull_request_target` or `workflow_run` MUST NEVER check out untrusted PR head code, execute scripts/binaries from PR branches, or run downloaded untrusted artifacts while holding elevated tokens or secrets.
-- **Same-repo / trusted-base verification:** When `pull_request_target` operates on metadata (labels, milestones, AC checkoff), verify it gates on trusted refs/base checkout only (or uses GitHub API without checkout) and validates same-repo PRs (`head.repo.full_name == github.repository`) before mutating state.
-- **Script injection prevention:** Never interpolate untrusted GitHub contexts (`github.event.issue.title`, `github.event.issue.body`, `github.event.comment.body`, `github.event.pull_request.title`, `github.event.pull_request.head.ref`, etc.) directly inside `run:` blocks via `${{ ... }}`. Pass them through `env:` variables and quote them properly in shell or read `process.env` in Node.js.
-- **Required static gates:** Workflow changes must pass both `actionlint` (including `shellcheck` on `run:` scripts) and `zizmor --offline` with zero unsuppressed findings. Flag new `# zizmor: ignore[...]` suppressions lacking a clear, narrow security justification.
+- **No untrusted execution:** Never check out PR head code, execute PR branch scripts, or run untrusted artifacts while holding elevated tokens or secrets.
+- **Trusted-base & same-repo checks:** Gate metadata mutations on trusted base refs (or API-only without checkout) and verify `head.repo.full_name == github.repository` before mutating state.
+- **No script injection:** Never interpolate untrusted GitHub contexts (`issue.title`, `issue.body`, `comment.body`, `pull_request.title`, `head.ref`, etc.) inside `run:` via `${{ ... }}`; pass via `env:` and read safely.
+- **Static gates:** Workflow changes must pass `actionlint` (`shellcheck`) and `zizmor --offline`. Flag broad or unjustified `# zizmor: ignore[...]` suppressions.
 
-## Organization Taxonomy & PR / Issue Hygiene
+## Taxonomy, PR Linkage & Org Scripts
 
-- **Universal labels (`labels.json`):** Maintain consistent label namespaces across repos:
-  - `type:*` (`type: bug`, `type: feature`, `type: perf`, `type: tooling`, `type: docs`, `type: chore`)
-  - `area:*` (repo-specific area labels)
-  - `priority:*` (`priority: P0` through `priority: P3`)
-  - `effort:*` (`effort: S`, `effort: M`, `effort: L`, `effort: XL`)
-  - Lifecycle/outcome labels (`status:*`, `triage: needed`, `outcome:*`)
-- **PR & issue linkage:** Non-trivial PRs should link their tracking issue with `Closes #N` (or `Part of #N` for phased work), and issues should include a `## Acceptance Criteria` checklist so org PR lifecycle gates (`pr-ac-gate-reusable.yml` / `pr-ac-checkoff-reusable.yml`) can evaluate and check them off accurately.
-- **Zero external runtime dependencies in org scripts:** Automation scripts under `scripts/*.mjs` run on Node.js ESM using built-in modules only; flag added third-party packages or shell-interpolated `gh`/git invocations.
+- **Universal labels (`labels.json`):** Enforce `type:*`, `area:*`, `priority: P0`–`P3`, `effort: S`–`XL`, `status:*`, `triage: needed`, and `outcome:*`.
+- **PR & issue linkage:** Non-exempt PRs must include a closing reference (`Closes #N` / `Fixes #N` / `Resolves #N`) recognized by `pr-lifecycle-ac.mjs`; use `Part of #N` only as a supplemental parent link. Issues should include `## Acceptance Criteria` checkboxes.
+- **Zero-dependency org scripts:** `scripts/*.mjs` must use Node.js ESM built-ins only and avoid shell-interpolated subprocess calls.
