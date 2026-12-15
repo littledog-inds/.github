@@ -435,12 +435,13 @@ export function parseTrustedLogins(raw) {
 }
 
 /**
- * Authorize OWNER on user-owned repos and explicitly configured MEMBER org admins on org repos.
+ * Authorize OWNER on user-owned repos and explicitly configured MEMBER/COLLABORATOR org admins on org repos
+ * (repo-scoped GITHUB_TOKEN reports private-membership org maintainers as COLLABORATOR).
  */
 export function isAuthorizedMaintainer(resource, trustedLogins = new Set()) {
   if (!resource || typeof resource !== 'object') return false;
   if (resource.author_association === 'OWNER') return true;
-  if (resource.author_association === 'MEMBER' && trustedLogins && trustedLogins.size > 0) {
+  if ((resource.author_association === 'MEMBER' || resource.author_association === 'COLLABORATOR') && trustedLogins && trustedLogins.size > 0) {
     const login = String(resource.user?.login || '').trim().toLowerCase();
     return Boolean(login && trustedLogins.has(login));
   }

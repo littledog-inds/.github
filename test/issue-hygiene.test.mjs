@@ -69,11 +69,11 @@ test('redactPersonalPaths redacts Unicode/spaced Windows profiles, macOS, Linux/
   assert.match(res.text, /"C:\/Users\/<user>" and "\/mnt\/c\/Users\/<user>"/);
   assert.match(res.text, /copied C:\/Users\/<user> to \/tmp\/out and \/mnt\/c\/Users\/<user> to \/var\/log/);
   assert.match(res.text, /C:\\Users\\<user>\\log/);
-  assert.ok(res.text.includes('https://example.com/home/alice/guide'));
-  assert.ok(res.text.includes('http://[::1]/?next=/home/alice/dashboard'));
-  assert.ok(res.text.includes('https://example.com/search?tags[]=1&path=/home/alice/log'));
-  assert.ok(res.text.includes("https://example.org/O'Brien?next=/home/alice"));
-  assert.ok(res.text.includes('https://en.wikipedia.org/wiki/Foo_(bar)/Users/bob'));
+  const urlPreservedLine = res.text.split('\n').find((line) => line.startsWith('URL preserved: ')) || '';
+  assert.equal(
+    urlPreservedLine,
+    "URL preserved: https://example.com/home/alice/guide, http://[::1]/?next=/home/alice/dashboard, https://example.com/search?tags[]=1&path=/home/alice/log, https://example.org/O'Brien?next=/home/alice, https://en.wikipedia.org/wiki/Foo_(bar)/Users/bob"
+  );
   assert.match(res.text, /\/Users\/Shared\/tool/);
   assert.match(res.text, /C:\\Users\\Public\\docs/);
   assert.match(res.text, /C:\/Users\/Public\/docs/);
@@ -160,6 +160,14 @@ test('parseTrustedLogins and isAuthorizedMaintainer recognize OWNER and configur
   assert.equal(
     isAuthorizedMaintainer({ author_association: 'MEMBER', user: { login: 'ookla-ariel-ride' } }, trusted),
     true
+  );
+  assert.equal(
+    isAuthorizedMaintainer({ author_association: 'COLLABORATOR', user: { login: 'ookla-ariel-ride' } }, trusted),
+    true
+  );
+  assert.equal(
+    isAuthorizedMaintainer({ author_association: 'COLLABORATOR', user: { login: 'untrusted-collab' } }, trusted),
+    false
   );
   assert.equal(
     isAuthorizedMaintainer({ author_association: 'MEMBER', user: { login: 'untrusted-member' } }, trusted),

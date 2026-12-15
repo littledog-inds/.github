@@ -133,7 +133,8 @@ export function isMatchingRepoIssue(issue, repo, expectedNumber = null) {
 function isAuthorizedActor(resource, trustedLogins) {
   if (!resource || typeof resource !== 'object') return false;
   if (resource.author_association === 'OWNER') return true;
-  if (resource.author_association === 'MEMBER') {
+  // Repo-scoped GITHUB_TOKEN reports private-membership org maintainers as COLLABORATOR instead of MEMBER.
+  if (resource.author_association === 'MEMBER' || resource.author_association === 'COLLABORATOR') {
     const trusted = parseTrustedLogins(trustedLogins);
     const login = String(resource.user?.login || '').trim().toLowerCase();
     return Boolean(login && trusted.has(login));
