@@ -25,6 +25,17 @@ function gitEnv() {
   return env;
 }
 
+function runRepoGit(cwd, args, input) {
+  return spawnSync('git', args, {
+    cwd,
+    input,
+    encoding: 'utf8',
+    shell: false,
+    windowsHide: true,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  });
+}
+
 function runGit(cwd, args, input) {
   return spawnSync('git', ['-c', 'core.excludesfile=', ...args], {
     cwd,
@@ -103,7 +114,7 @@ test('baseline .gitignore ignores secrets, OS junk, agentic configs, and logs wi
 
   const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'org-gitignore-check-'));
   try {
-    assert.equal(runGit(tmpRepo, ['init', '-q']).status, 0);
+    assert.equal(runGit(tmpRepo, ['init', '-q', '--template=']).status, 0);
     fs.writeFileSync(path.join(tmpRepo, '.gitignore'), content, 'utf8');
 
     const mustIgnore = [
@@ -163,7 +174,7 @@ test('baseline .gitignore ignores secrets, OS junk, agentic configs, and logs wi
   }
 
   // Zero tracked-file regressions in this repository
-  const ignoredTracked = runGit(REPO_ROOT, ['ls-files', '-i', '-c', '--exclude-from=.gitignore']);
+  const ignoredTracked = runRepoGit(REPO_ROOT, ['ls-files', '-i', '-c', '--exclude-from=.gitignore']);
   assert.equal(ignoredTracked.status, 0, ignoredTracked.stderr || ignoredTracked.stdout);
   assert.equal(ignoredTracked.stdout.trim(), '', `unexpected tracked files ignored: ${ignoredTracked.stdout}`);
 });
