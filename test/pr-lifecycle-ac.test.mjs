@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -1036,4 +1037,88 @@ test('evaluateWithJev, evaluateWithGitHubModels, formatCheckoffWarningComment, a
   assert.deepEqual(emptyJev.results, []);
   const emptyGh = await evaluateWithGitHubModels({ criteria: [], token: 't' });
   assert.deepEqual(emptyGh.results, []);
+});
+
+test('runGate writes accurate static step summaries for passing verdicts, enforcement modes, and release-title exemptions', async () => {
+  const repo = 'littledog-inds/harness-mgr';
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ac-summary-'));
+  const summaryFile = path.join(tmpDir, 'summary.md');
+  const prevSummary = process.env.GITHUB_STEP_SUMMARY;
+  process.env.GITHUB_STEP_SUMMARY = summaryFile;
+  try {
+    // 1. Release-title exemption writes static 'maintainer release PR title' label
+    await runGate({
+      token: 'tok',
+      repo,
+      prNumber: 201,
+      fetchImpl: async () =>
+        jsonResponse({
+          number: 201,
+          title: 'chore(release): v2.15.0',
+          user: { login: 'maintainer1' },
+          author_association: 'OWNER',
+          head: { ref: 'prep-215', sha: SHA_A, repo: { full_name: repo } },
+          base: { ref: 'main', sha: SHA_BASE, repo: { full_name: repo } },
+        }),
+    });
+    const exemptSummary = fs.readFileSync(summaryFile, 'utf8');
+    assert.match(exemptSummary, /Skipped PR #201: maintainer release PR title\./);
+
+    // 2. Non-exempt PR counts r.verdict === 'PASS' and includes static enforce/shadow labels
+    fs.writeFileSync(summaryFile, '', 'utf8');
+    await runGate({
+      token: 'tok',
+      repo,
+      prNumber: 202,
+      typesafeApiKey: 'ts-key',
+      enforceLifecycle: true,
+      enforceAc: false,
+      fetchImpl: async (url) => {
+        if (url.includes('typesafe.ai')) {
+          return jsonResponse({
+            answers: {
+              ac1: { type: 'noul', noul: 0.92 },
+              ac2: { type: 'noul', noul: 0.88 },
+            },
+          });
+        }
+        if (url.endsWith(`/repos/${repo}/pulls/202`)) {
+          return jsonResponse({
+            number: 202,
+            title: 'feat: test summary',
+            body: 'Closes #10',
+            changed_files: 1,
+            labels: [],
+            user: { login: 'dev1' },
+            author_association: 'MEMBER',
+            head: { ref: 'feat/test', sha: SHA_A, repo: { full_name: repo } },
+            base: { ref: 'main', sha: SHA_BASE, repo: { full_name: repo } },
+          });
+        }
+        if (url.includes('/milestones?')) return jsonResponse([{ number: 1, title: 'v2.16.0' }]);
+        if (url.endsWith(`/repos/${repo}/issues/10`)) {
+          return jsonResponse({
+            number: 10,
+            repository_url: `https://api.github.com/repos/${repo}`,
+            type: { name: 'Feature' },
+            milestone: { title: 'v2.16.0' },
+            labels: [{ name: 'type: feature' }, { name: 'priority: p1' }, { name: 'effort: s' }],
+            body: '## Acceptance Criteria\n- [ ] Criterion one\n- [ ] Criterion two\n',
+          });
+        }
+        if (url.includes(`/compare/${SHA_BASE}...${SHA_A}`)) {
+          return jsonResponse({ files: [{ filename: 'src/a.js', status: 'modified', patch: '+ok' }] });
+        }
+        if (url.includes('/issues/202/comments')) return jsonResponse([]);
+        return jsonResponse({ id: 1 });
+      },
+    });
+    const gateSummary = fs.readFileSync(summaryFile, 'utf8');
+    assert.match(gateSummary, /- Lifecycle \(enforce\): PASS/);
+    assert.match(gateSummary, /- Acceptance Criteria \(shadow\): PASS \(2\/2 passed via jev\)/);
+  } finally {
+    if (prevSummary === undefined) delete process.env.GITHUB_STEP_SUMMARY;
+    else process.env.GITHUB_STEP_SUMMARY = prevSummary;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

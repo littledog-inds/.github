@@ -1733,7 +1733,9 @@ export async function runGate({
     console.log(msg);
     const exemptionKind = exemption.reason.startsWith('maintainer release branch')
       ? 'maintainer release branch'
-      : 'exempt author';
+      : exemption.reason === 'maintainer release PR title'
+        ? 'maintainer release PR title'
+        : 'exempt author';
     appendStepSummary(`### PR Lifecycle & AC Gate\n\nSkipped PR #${Number(prNumber)}: ${exemptionKind}.`);
     return { skipped: true, passed: true, reason: exemption.reason };
   }
@@ -1880,14 +1882,16 @@ export async function runGate({
   const safeEvaluator = /^(?:jev|github-models|none|unavailable)$/.test(String(evalRes.evaluator || ''))
     ? String(evalRes.evaluator)
     : 'other';
-  const passedCount = evalRes.results.filter((r) => r.passed).length;
+  const passedCount = evalRes.results.filter((r) => r.verdict === 'PASS').length;
+  const lifecycleMode = enforceLifecycle ? 'enforce' : 'shadow';
+  const acMode = enforceAc ? 'enforce' : 'shadow';
   appendStepSummary(
     [
       '### PR Lifecycle & AC Gate',
       '',
       `- PR: #${Number(prNumber)}`,
-      `- Lifecycle: ${lifecyclePassed ? 'PASS' : 'FAIL'}`,
-      `- Acceptance Criteria: ${acPassed ? 'PASS' : 'FAIL'} (${passedCount}/${evalRes.results.length} passed via ${safeEvaluator})`,
+      `- Lifecycle (${lifecycleMode}): ${lifecyclePassed ? 'PASS' : 'FAIL'}`,
+      `- Acceptance Criteria (${acMode}): ${acPassed ? 'PASS' : 'FAIL'} (${passedCount}/${evalRes.results.length} passed via ${safeEvaluator})`,
       `- Waived: ${liveWaived ? 'yes' : 'no'}`,
     ].join('\n')
   );
