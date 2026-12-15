@@ -41,16 +41,17 @@ on:
         description: Optional TypeSafe Jev API key for primary calibrated AC evaluation
         required: false
 
-permissions:
-  contents: read
-  issues: read
-  pull-requests: write
-  models: read
+permissions: {}
 
 jobs:
   pr-ac-gate:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: write
+      models: read
     concurrency:
       group: reusable-pr-ac-gate-${{ github.repository }}-${{ inputs.pr_number }}
       cancel-in-progress: true
@@ -82,10 +83,10 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 24
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '22'
+          node-version: '24'
           package-manager-cache: false
 
       - name: Run PR lifecycle and independent AC gate

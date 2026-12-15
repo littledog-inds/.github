@@ -9,12 +9,14 @@ on:
         type: string
         default: ''
 
-permissions:
-  issues: write
+permissions: {}
 
 jobs:
   mark:
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.issue_number != '' && 5 || 60 }}
+    permissions:
+      issues: write
     steps:
       - name: Mark open issues missing priority, effort, or active milestone
         shell: bash

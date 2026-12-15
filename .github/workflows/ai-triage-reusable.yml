@@ -38,16 +38,17 @@ on:
         type: string
         default: '5'
 
-permissions:
-  contents: read
-  issues: write
-  models: read
+permissions: {}
 
 jobs:
   triage:
     if: ${{ inputs.trigger_mode != 'sweep' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      models: read
     concurrency:
       group: reusable-ai-triage-${{ github.repository }}-${{ inputs.issue_number || inputs.trigger_mode }}
       cancel-in-progress: false
@@ -94,10 +95,10 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 24
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '22'
+          node-version: '24'
           package-manager-cache: false
 
       - name: Run GitHub Models AI triage
@@ -116,6 +117,8 @@ jobs:
     if: ${{ inputs.trigger_mode == 'sweep' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      issues: read
     concurrency:
       group: reusable-ai-triage-${{ github.repository }}-sweep
       cancel-in-progress: false
@@ -156,10 +159,10 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 24
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '22'
+          node-version: '24'
           package-manager-cache: false
 
       - name: Discover eligible triage:needed issues
@@ -180,6 +183,10 @@ jobs:
     if: ${{ inputs.trigger_mode == 'sweep' && needs.sweep_discover.outputs.has_issues == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      models: read
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -204,10 +211,10 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 24
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: '22'
+          node-version: '24'
           package-manager-cache: false
 
       - name: Run GitHub Models AI triage for swept issue
