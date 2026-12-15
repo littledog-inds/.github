@@ -324,7 +324,9 @@ test('redactForInference and buildBoundedPrDiff scrub paths and credentials in d
   assert.equal(built.diff.includes(fakeAws), false);
   assert.equal(built.diff.includes('super-secret-token-12345'), false);
   assert.equal(built.truncated, true);
-  assert.equal(redactForInference('Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9').includes('eyJhbGci'), false);
+  const fakeBearerPrefix = ['Authorization:', 'Bearer'].join(' ');
+  const fakeJwtHead = ['eyJhbGci', 'OiJIUzI1NiIsInR5cCI6IkpXVCJ9'].join('');
+  assert.equal(redactForInference(`${fakeBearerPrefix} ${fakeJwtHead}`).includes('eyJhbGci'), false);
   // Quoted JSON properties & passwords with punctuation on both added and deleted lines are redacted
   const jsonDiff =
     '-  "client_secret": "plainUnprefixedSecretValue12345"\n' +

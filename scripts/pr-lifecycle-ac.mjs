@@ -1731,7 +1731,10 @@ export async function runGate({
   if (exemption.exempt) {
     const msg = `[pr-lifecycle-ac] Exempt PR #${prNumber} (${exemption.reason}); skipping lifecycle and AC gate.`;
     console.log(msg);
-    appendStepSummary(`### PR Lifecycle & AC Gate\n\nSkipped PR #${prNumber}: ${exemption.reason}.`);
+    const exemptionKind = exemption.reason.startsWith('maintainer release branch')
+      ? 'maintainer release branch'
+      : 'exempt author';
+    appendStepSummary(`### PR Lifecycle & AC Gate\n\nSkipped PR #${Number(prNumber)}: ${exemptionKind}.`);
     return { skipped: true, passed: true, reason: exemption.reason };
   }
 
@@ -1874,7 +1877,20 @@ export async function runGate({
     waiverLabel,
   });
 
-  appendStepSummary(commentBody);
+  const safeEvaluator = /^(?:jev|github-models|none|unavailable)$/.test(String(evalRes.evaluator || ''))
+    ? String(evalRes.evaluator)
+    : 'other';
+  const passedCount = evalRes.results.filter((r) => r.passed).length;
+  appendStepSummary(
+    [
+      '### PR Lifecycle & AC Gate',
+      '',
+      `- PR: #${Number(prNumber)}`,
+      `- Lifecycle: ${lifecyclePassed ? 'PASS' : 'FAIL'}`,
+      `- Acceptance Criteria: ${acPassed ? 'PASS' : 'FAIL'} (${passedCount}/${evalRes.results.length} passed via ${safeEvaluator})`,
+      `- Waived: ${liveWaived ? 'yes' : 'no'}`,
+    ].join('\n')
+  );
 
   try {
     await upsertBotComment({

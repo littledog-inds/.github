@@ -53,12 +53,22 @@ test('validateModelId accepts publisher/model IDs and rejects malformed or trave
 test('isAuthorizedTrigger gates opened mode to OWNER/trusted MEMBER and requires open non-PR issue in all modes', () => {
   const openOwner = { state: 'open', author_association: 'OWNER', user: { login: 'ookla-ariel-ride' } };
   const openTrustedMember = { state: 'open', author_association: 'MEMBER', user: { login: 'ookla-ariel-ride' } };
+  const openTrustedCollab = { state: 'open', author_association: 'COLLABORATOR', user: { login: 'ookla-ariel-ride' } };
+  const openUntrustedCollab = { state: 'open', author_association: 'COLLABORATOR', user: { login: 'other-collab' } };
   const openUntrustedMember = { state: 'open', author_association: 'MEMBER', user: { login: 'other-member' } };
   const openContributor = { state: 'open', author_association: 'NONE', user: { login: 'external' } };
   const closedOwner = { state: 'closed', author_association: 'OWNER', user: { login: 'ookla-ariel-ride' } };
   const prOwner = { state: 'open', pull_request: {}, author_association: 'OWNER', user: { login: 'ookla-ariel-ride' } };
 
   assert.equal(isAuthorizedTrigger({ issue: openOwner, triggerMode: 'opened', trustedLogins: '' }), true);
+  assert.equal(
+    isAuthorizedTrigger({ issue: openTrustedCollab, triggerMode: 'opened', trustedLogins: 'ookla-ariel-ride' }),
+    true
+  );
+  assert.equal(
+    isAuthorizedTrigger({ issue: openUntrustedCollab, triggerMode: 'opened', trustedLogins: 'ookla-ariel-ride' }),
+    false
+  );
   assert.equal(
     isAuthorizedTrigger({ issue: openTrustedMember, triggerMode: 'opened', trustedLogins: 'ookla-ariel-ride' }),
     true
