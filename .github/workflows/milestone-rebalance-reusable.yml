@@ -134,9 +134,11 @@ jobs:
             echo "default_branch must be a valid branch name" >&2
             exit 1
           fi
-          printf 'rev=%s\n' "$HELPER_REF" >> "$GITHUB_OUTPUT"
-          printf 'budget_path=%s\n' "$BUDGET_PATH" >> "$GITHUB_OUTPUT"
-          printf 'default_branch=%s\n' "$DEFAULT_BRANCH" >> "$GITHUB_OUTPUT"
+          {
+            printf 'rev=%s\n' "$HELPER_REF"
+            printf 'budget_path=%s\n' "$BUDGET_PATH"
+            printf 'default_branch=%s\n' "$DEFAULT_BRANCH"
+          } >> "$GITHUB_OUTPUT"
 
       # Security invariant: sparse-checkout ONLY the budget JSON from caller default branch (never PR code).
       - name: Checkout caller milestone budget config
