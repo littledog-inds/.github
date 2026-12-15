@@ -1,0 +1,197 @@
+# Reusable Daily Hybrid Milestone Rebalancer
+#
+# Recommended caller triggers:
+#   on:
+#     schedule:
+#       - cron: '17 9 * * *'
+#     workflow_dispatch:
+#       inputs:
+#         mode: { type: choice, options: [proposal, apply], default: proposal }
+#         dry_run: { type: boolean, default: false }
+#     issue_comment: # zizmor: ignore[dangerous-triggers] trusted maintainer /apply-milestones only; never checks out PR code
+#       types: [created]
+#
+# Guard the caller job to the default branch and, for issue_comment, non-PR issues with
+# `/apply-milestones` from OWNER / trusted MEMBER, then pass `comment_id` for defense-in-depth.
+
+name: Reusable Milestone Rebalancer
+
+on:
+  workflow_call:
+    inputs:
+      helper_ref:
+        description: Immutable 40-char commit SHA of littledog-inds/.github to check out scripts/milestone-rebalance.mjs from
+        required: true
+        type: string
+      mode:
+        description: Run mode ('proposal', 'apply', 'apply-comment', or empty to use apply_enabled)
+        required: false
+        type: string
+        default: ''
+      dry_run:
+        description: Read-only dry run (zero GitHub write calls)
+        required: false
+        type: boolean
+        default: false
+      issue_number:
+        description: Rolling proposal issue number (for apply-comment mode)
+        required: false
+        type: string
+        default: ''
+      comment_id:
+        description: Triggering issue comment ID (verifies maintainer authorization in apply-comment mode)
+        required: false
+        type: string
+        default: ''
+      budget_path:
+        description: Relative path to milestone budget JSON in the calling repository
+        required: false
+        type: string
+        default: '.github/milestone-budget.json'
+      apply_enabled:
+        description: When true and mode is empty, apply validated moves directly instead of opening a proposal
+        required: false
+        type: boolean
+        default: false
+      trusted_logins:
+        description: Comma-separated GitHub logins authorized as org maintainers (MEMBER) in addition to repo OWNER
+        required: false
+        type: string
+        default: 'ookla-ariel-ride'
+      default_branch:
+        description: Optional caller default branch name to pin budget checkout (defaults to repository default branch)
+        required: false
+        type: string
+        default: ''
+    secrets:
+      anthropic_api_key:
+        description: Optional Anthropic API key for primary milestone theming (falls back to GitHub Models, then deterministic planner)
+        required: false
+
+permissions: {}
+
+jobs:
+  rebalance:
+    name: Rebalance release milestones
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+      models: read
+    concurrency:
+      group: reusable-milestone-rebalance-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - name: Validate inputs and pinned helper commit SHA
+        id: ref
+        shell: bash
+        env:
+          HELPER_REF: ${{ inputs.helper_ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          MODE: ${{ inputs.mode }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+          COMMENT_ID: ${{ inputs.comment_id }}
+          BUDGET_PATH: ${{ inputs.budget_path }}
+          DEFAULT_BRANCH: ${{ inputs.default_branch || github.event.repository.default_branch || '' }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$HELPER_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "helper_ref must be a full 40-character lowercase commit SHA of littledog-inds/.github" >&2
+            exit 1
+          fi
+          case "$MODE" in
+            ''|proposal|apply|apply-comment) ;;
+            *)
+              echo "mode must be '', 'proposal', 'apply', or 'apply-comment'" >&2
+              exit 1
+              ;;
+          esac
+          if [[ -n "$ISSUE_NUMBER" && ! "$ISSUE_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "issue_number must be empty or a positive integer" >&2
+            exit 1
+          fi
+          if [[ -n "$COMMENT_ID" && ! "$COMMENT_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "comment_id must be empty or a positive integer" >&2
+            exit 1
+          fi
+          if [[ "$EVENT_NAME" == "issue_comment" || -n "$COMMENT_ID" ]]; then
+            if [[ "$MODE" != "apply-comment" || -z "$ISSUE_NUMBER" || -z "$COMMENT_ID" ]]; then
+              echo "issue_comment runs require mode='apply-comment' and both issue_number and comment_id" >&2
+              exit 1
+            fi
+          fi
+          if [[ "$MODE" == "apply-comment" && ( -z "$ISSUE_NUMBER" || -z "$COMMENT_ID" ) ]]; then
+            echo "apply-comment mode requires both issue_number and comment_id" >&2
+            exit 1
+          fi
+          if [[ ! "$BUDGET_PATH" =~ ^[A-Za-z0-9._/-]{1,128}$ || "$BUDGET_PATH" == /* || "$BUDGET_PATH" == *".."* ]]; then
+            echo "budget_path must be a safe repository-relative path" >&2
+            exit 1
+          fi
+          if [[ -n "$DEFAULT_BRANCH" && ( ! "$DEFAULT_BRANCH" =~ ^[A-Za-z0-9._/-]{1,128}$ || "$DEFAULT_BRANCH" == *".."* ) ]]; then
+            echo "default_branch must be a valid branch name" >&2
+            exit 1
+          fi
+          printf 'rev=%s\n' "$HELPER_REF" >> "$GITHUB_OUTPUT"
+          printf 'budget_path=%s\n' "$BUDGET_PATH" >> "$GITHUB_OUTPUT"
+          printf 'default_branch=%s\n' "$DEFAULT_BRANCH" >> "$GITHUB_OUTPUT"
+
+      # Security invariant: sparse-checkout ONLY the budget JSON from caller default branch (never PR code).
+      - name: Checkout caller milestone budget config
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.ref.outputs.default_branch }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: ${{ steps.ref.outputs.budget_path }}
+          sparse-checkout-cone-mode: false
+
+      - name: Checkout shared milestone rebalancer helper at pinned commit SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: littledog-inds/.github
+          ref: ${{ steps.ref.outputs.rev }}
+          path: .rebalance-kit
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Run milestone rebalancer
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_GRAPHQL_URL: ${{ github.graphql_url }}
+          ANTHROPIC_API_KEY: ${{ secrets.anthropic_api_key }}
+          MILESTONE_REBALANCE_APPLY: ${{ inputs.apply_enabled }}
+          REPO: ${{ github.repository }}
+          REPO_DIR: ${{ github.workspace }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+          COMMENT_ID: ${{ inputs.comment_id }}
+          BUDGET_PATH: ${{ steps.ref.outputs.budget_path }}
+          TRUSTED_LOGINS: ${{ inputs.trusted_logins }}
+        run: |
+          set -euo pipefail
+          ARGS=(--repo "$REPO" --repo-dir "$REPO_DIR" --budget "$BUDGET_PATH")
+          if [ -n "$INPUT_MODE" ]; then
+            ARGS+=(--mode "$INPUT_MODE")
+          fi
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          if [ -n "$ISSUE_NUMBER" ]; then
+            ARGS+=(--issue "$ISSUE_NUMBER")
+          fi
+          if [ -n "$COMMENT_ID" ]; then
+            ARGS+=(--comment-id "$COMMENT_ID")
+          fi
+          node "${GITHUB_WORKSPACE}/.rebalance-kit/scripts/milestone-rebalance.mjs" "${ARGS[@]}"

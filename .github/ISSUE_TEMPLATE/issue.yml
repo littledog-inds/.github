@@ -38,9 +38,10 @@ body:
     validations:
       required: true
   - type: textarea
-    id: done
+    id: acceptance-criteria
     attributes:
-      label: Done when
+      label: Acceptance Criteria
+      description: Verifiable checklist items evaluated before merge.
       value: |
         - [ ] Behavior implemented and covered by tests
         - [ ] Lint, CI, and adversarial review pass
