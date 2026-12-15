@@ -2,11 +2,11 @@
 set -euo pipefail
 
 # Sync universal triage labels, optionally prune unused overlapping GitHub defaults,
-# and (optionally) sync area:* labels / caller workflow to any GitHub repo.
-# Usage: bash ./scripts/bootstrap-repo.sh <[host/]owner/repo> [--prune-defaults] [--write-workflow <path>] [area1,area2 ...]
+# and (optionally) sync area:* labels, caller workflow, and baseline .gitignore to any GitHub repo.
+# Usage: bash ./scripts/bootstrap-repo.sh <[host/]owner/repo> [--prune-defaults] [--write-workflow <path>] [--write-gitignore <path>] [--force-gitignore] [area1,area2 ...]
 
 if [ "$#" -lt 1 ]; then
-  echo "Usage: $0 <[host/]owner/repo> [--prune-defaults] [--write-workflow <path>] [area1 area2 ...]" >&2
+  echo "Usage: $0 <[host/]owner/repo> [--prune-defaults] [--write-workflow <path>] [--write-gitignore <path>] [--force-gitignore] [area1 area2 ...]" >&2
   exit 2
 fi
 
@@ -14,6 +14,8 @@ REPO="$1"
 shift
 
 WORKFLOW_OUT=""
+GITIGNORE_OUT=""
+FORCE_GITIGNORE=0
 PRUNE_DEFAULTS=0
 RAW_AREAS=()
 while [ "$#" -gt 0 ]; do
@@ -38,12 +40,37 @@ while [ "$#" -gt 0 ]; do
       fi
       shift
       ;;
+    --write-gitignore)
+      if [ "$#" -lt 2 ] || [ -z "$2" ] || [[ "$2" == -* ]]; then
+        echo "Error: --write-gitignore requires a file or directory path (prefix dash-leading paths with ./, e.g. --write-gitignore ./-.gitignore)." >&2
+        exit 2
+      fi
+      GITIGNORE_OUT="$2"
+      shift 2
+      ;;
+    --write-gitignore=*)
+      GITIGNORE_OUT="${1#--write-gitignore=}"
+      if [ -z "$GITIGNORE_OUT" ]; then
+        echo "Error: --write-gitignore requires a file or directory path." >&2
+        exit 2
+      fi
+      shift
+      ;;
+    --force-gitignore)
+      FORCE_GITIGNORE=1
+      shift
+      ;;
     *)
       RAW_AREAS+=("$1")
       shift
       ;;
   esac
 done
+
+if [ "$FORCE_GITIGNORE" -eq 1 ] && [ -z "$GITIGNORE_OUT" ]; then
+  echo "Error: --force-gitignore requires --write-gitignore <path>." >&2
+  exit 2
+fi
 
 IFS='/' read -r -a REPO_PARTS <<< "$REPO"
 REPO_HOST=""
@@ -222,4 +249,88 @@ jobs:
       issue_number: \${{ format('{0}', github.event.issue.number || '') }}
 EOF
   echo "Wrote SHA-pinned caller workflow (${pinned_sha}) to ${WORKFLOW_OUT}."
+fi
+
+if [ -n "$GITIGNORE_OUT" ]; then
+  GITIGNORE_TEMPLATE="${SCRIPT_DIR}/../.gitignore"
+  if [ ! -f "$GITIGNORE_TEMPLATE" ] || [ -L "$GITIGNORE_TEMPLATE" ]; then
+    echo "Error: baseline .gitignore template not found at ${GITIGNORE_TEMPLATE}." >&2
+    exit 1
+  fi
+
+  [[ "$GITIGNORE_OUT" == -* ]] && GITIGNORE_OUT="./${GITIGNORE_OUT}"
+  if [ -L "$GITIGNORE_OUT" ]; then
+    echo "Error: refusing to modify symlink target: ${GITIGNORE_OUT}" >&2
+    exit 1
+  fi
+  if [ -d "$GITIGNORE_OUT" ]; then
+    GITIGNORE_OUT="${GITIGNORE_OUT%/}/.gitignore"
+    if [ -L "$GITIGNORE_OUT" ]; then
+      echo "Error: refusing to modify symlink target: ${GITIGNORE_OUT}" >&2
+      exit 1
+    fi
+  fi
+  if [ -e "$GITIGNORE_OUT" ] && [ ! -f "$GITIGNORE_OUT" ]; then
+    echo "Error: target path is not a regular file: ${GITIGNORE_OUT}" >&2
+    exit 1
+  fi
+
+  out_dir="$(dirname -- "$GITIGNORE_OUT")"
+  mkdir -p -- "$out_dir"
+
+  if [ ! -e "$GITIGNORE_OUT" ] || [ "$FORCE_GITIGNORE" -eq 1 ]; then
+    tmp_out="$(mktemp "${out_dir}/.gitignore.tmp.XXXXXX")"
+    if ! cat -- "$GITIGNORE_TEMPLATE" > "$tmp_out" || ! mv -f -- "$tmp_out" "$GITIGNORE_OUT"; then
+      rm -f -- "$tmp_out"
+      exit 1
+    fi
+    echo "Wrote baseline .gitignore to ${GITIGNORE_OUT}."
+  else
+    existing_norm="$(tr -d '\r' < "$GITIGNORE_OUT")"
+    missing_lines=()
+    added_env_glob=0
+    added_vscode_glob=0
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line%$'\r'}"
+      case "$line" in
+        ''|'#'*) continue ;;
+      esac
+      if ! grep -Fqx -- "$line" <<< "$existing_norm"; then
+        missing_lines+=("$line")
+        if [ "$line" = ".env.*" ]; then
+          added_env_glob=1
+        elif [ "$line" = ".vscode/*" ]; then
+          added_vscode_glob=1
+        fi
+      else
+        # Preserve companion negations if we just appended a broader glob after an earlier negation.
+        if [ "$line" = "!.env.example" ] && [ "$added_env_glob" -eq 1 ]; then
+          missing_lines+=("$line")
+        elif [ "$line" = "!.vscode/extensions.json" ] && [ "$added_vscode_glob" -eq 1 ]; then
+          missing_lines+=("$line")
+        fi
+      fi
+    done < "$GITIGNORE_TEMPLATE"
+
+    if [ "${#missing_lines[@]}" -eq 0 ]; then
+      echo "Baseline .gitignore entries already present in ${GITIGNORE_OUT} (unchanged)."
+    else
+      tmp_out="$(mktemp "${out_dir}/.gitignore.tmp.XXXXXX")"
+      if ! {
+        cat -- "$GITIGNORE_OUT"
+        if [ -s "$GITIGNORE_OUT" ]; then
+          if [ -n "$(tail -c 1 "$GITIGNORE_OUT")" ]; then
+            printf '\n'
+          fi
+          printf '\n'
+        fi
+        printf '# Added by littledog-inds/.github baseline .gitignore\n'
+        printf '%s\n' "${missing_lines[@]}"
+      } > "$tmp_out" || ! mv -f -- "$tmp_out" "$GITIGNORE_OUT"; then
+        rm -f -- "$tmp_out"
+        exit 1
+      fi
+      echo "Appended ${#missing_lines[@]} missing baseline .gitignore pattern(s) to ${GITIGNORE_OUT} (non-destructive)."
+    fi
+  fi
 fi

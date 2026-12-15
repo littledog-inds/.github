@@ -1,19 +1,25 @@
 <#
 .SYNOPSIS
-  Sync universal triage labels, optionally prune unused overlapping GitHub defaults, and (optionally) write the caller triage workflow for any GitHub repository.
+  Sync universal triage labels, optionally prune unused overlapping GitHub defaults, and (optionally) write the caller triage workflow and baseline .gitignore for any GitHub repository.
 .EXAMPLE
-  pwsh -NoProfile -File .\scripts\bootstrap-repo.ps1 -Repo littledog-inds/harness-mgr -PruneDefaults -AreaLabels "tui,cli,scanner" -WriteWorkflowTo ..\harness-manager\.github\workflows\triage.yml
+  pwsh -NoProfile -File .\scripts\bootstrap-repo.ps1 -Repo littledog-inds/harness-mgr -PruneDefaults -AreaLabels "tui,cli,scanner" -WriteWorkflowTo ..\harness-manager\.github\workflows\triage.yml -WriteGitignoreTo ..\harness-manager\.gitignore
 #>
 [CmdletBinding()]
 param(
   [Parameter(Mandatory)][string]$Repo,
   [string[]]$AreaLabels = @(),
   [string]$WriteWorkflowTo,
+  [string]$WriteGitignoreTo,
+  [switch]$ForceGitignore,
   [switch]$PruneDefaults
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+if ($ForceGitignore -and -not $WriteGitignoreTo) {
+  throw 'Error: -ForceGitignore requires -WriteGitignoreTo <path>.'
+}
 
 function Invoke-GhChecked {
   param([Parameter(Mandatory)][string[]]$ArgsList)
@@ -205,4 +211,107 @@ jobs:
   }
   Set-Content -LiteralPath $WriteWorkflowTo -Value $caller -Encoding UTF8 -NoNewline
   Write-Host "Wrote SHA-pinned caller workflow ($pinnedSha) to $WriteWorkflowTo."
+}
+
+if ($WriteGitignoreTo) {
+  $gitignoreTemplatePath = Join-Path (Split-Path -Parent $PSScriptRoot) '.gitignore'
+  if (-not (Test-Path -LiteralPath $gitignoreTemplatePath -PathType Leaf)) {
+    throw "Baseline .gitignore template not found at $gitignoreTemplatePath."
+  }
+  $templateItem = Get-Item -LiteralPath $gitignoreTemplatePath -Force
+  if ($templateItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+    throw "Refusing to read symlink/reparse point template: $gitignoreTemplatePath"
+  }
+
+  $targetPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WriteGitignoreTo)
+  $existingItem = Get-Item -LiteralPath $targetPath -Force -ErrorAction SilentlyContinue
+  if ($null -ne $existingItem) {
+    if ($existingItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+      throw "Refusing to modify symlink/reparse point target: $targetPath"
+    }
+    if ($existingItem.PSIsContainer) {
+      $targetPath = Join-Path $targetPath '.gitignore'
+      $childItem = Get-Item -LiteralPath $targetPath -Force -ErrorAction SilentlyContinue
+      if ($null -ne $childItem) {
+        if ($childItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+          throw "Refusing to modify symlink/reparse point target: $targetPath"
+        }
+        if ($childItem.PSIsContainer) {
+          throw "Target path is a directory, not a regular file: $targetPath"
+        }
+      }
+    }
+  }
+
+  $parentDir = Split-Path -Parent $targetPath
+  if ($parentDir -and -not (Test-Path -LiteralPath $parentDir)) {
+    New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+  }
+
+  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+  $templateContent = [System.IO.File]::ReadAllText($gitignoreTemplatePath, $utf8NoBom)
+
+  if (-not (Test-Path -LiteralPath $targetPath) -or $ForceGitignore) {
+    $tmpPath = Join-Path $parentDir (".gitignore.tmp.$([System.Guid]::NewGuid().ToString('N'))")
+    try {
+      [System.IO.File]::WriteAllText($tmpPath, $templateContent, $utf8NoBom)
+      Move-Item -LiteralPath $tmpPath -Destination $targetPath -Force
+    } catch {
+      if (Test-Path -LiteralPath $tmpPath) { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue }
+      throw
+    }
+    Write-Host "Wrote baseline .gitignore to $targetPath."
+  } else {
+    $existingContent = [System.IO.File]::ReadAllText($targetPath, $utf8NoBom)
+    $existingSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    foreach ($existingLine in ($existingContent -split "`r?`n")) {
+      [void]$existingSet.Add($existingLine)
+    }
+
+    $missing = New-Object 'System.Collections.Generic.List[string]'
+    $addedEnvGlob = $false
+    $addedVscodeGlob = $false
+    foreach ($rawLine in ($templateContent -split "`r?`n")) {
+      $line = $rawLine.TrimEnd("`r")
+      if ([string]::IsNullOrEmpty($line) -or $line.StartsWith('#')) { continue }
+      if (-not $existingSet.Contains($line)) {
+        [void]$missing.Add($line)
+        if ($line -eq '.env.*') { $addedEnvGlob = $true }
+        elseif ($line -eq '.vscode/*') { $addedVscodeGlob = $true }
+      } else {
+        if ($line -eq '!.env.example' -and $addedEnvGlob) {
+          [void]$missing.Add($line)
+        } elseif ($line -eq '!.vscode/extensions.json' -and $addedVscodeGlob) {
+          [void]$missing.Add($line)
+        }
+      }
+    }
+
+    if ($missing.Count -eq 0) {
+      Write-Host "Baseline .gitignore entries already present in $targetPath (unchanged)."
+    } else {
+      $sb = New-Object System.Text.StringBuilder
+      [void]$sb.Append($existingContent)
+      if ($existingContent.Length -gt 0) {
+        if (-not $existingContent.EndsWith("`n")) {
+          [void]$sb.Append("`n")
+        }
+        [void]$sb.Append("`n")
+      }
+      [void]$sb.Append("# Added by littledog-inds/.github baseline .gitignore`n")
+      foreach ($m in $missing) {
+        [void]$sb.Append($m)
+        [void]$sb.Append("`n")
+      }
+      $tmpPath = Join-Path $parentDir (".gitignore.tmp.$([System.Guid]::NewGuid().ToString('N'))")
+      try {
+        [System.IO.File]::WriteAllText($tmpPath, $sb.ToString(), $utf8NoBom)
+        Move-Item -LiteralPath $tmpPath -Destination $targetPath -Force
+      } catch {
+        if (Test-Path -LiteralPath $tmpPath) { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue }
+        throw
+      }
+      Write-Host "Appended $($missing.Count) missing baseline .gitignore pattern(s) to $targetPath (non-destructive)."
+    }
+  }
 }
