@@ -1,0 +1,45 @@
+name: Reusable Workflow Security Analysis (zizmor)
+
+on:
+  workflow_call:
+    inputs:
+      upload_sarif:
+        description: Upload zizmor SARIF results to GitHub Code Scanning
+        required: false
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  zizmor:
+    name: Workflow security analysis (zizmor)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    concurrency:
+      group: reusable-zizmor-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Upload zizmor SARIF to Code Scanning
+        if: ${{ inputs.upload_sarif }}
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          advanced-security: true
+          version: 1.33.1
+
+      # SARIF mode exits 0 even with findings, so this second run is the gate.
+      - name: Fail on zizmor findings
+        if: ${{ !cancelled() }}
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          advanced-security: false
+          annotations: true
+          version: 1.33.1

@@ -1,0 +1,37 @@
+name: Reusable OpenSSF Scorecard
+
+on:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  scorecard:
+    name: Supply-chain audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    concurrency:
+      group: reusable-scorecard-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run OpenSSF Scorecard
+        uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        with:
+          results_file: scorecard.sarif
+          results_format: sarif
+          # Results stay in this repository's Code Scanning; nothing is sent to the public Scorecard API.
+          publish_results: false
+
+      - name: Upload SARIF to Code Scanning
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: scorecard.sarif
+          category: scorecard

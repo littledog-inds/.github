@@ -1,0 +1,90 @@
+name: Reusable Security Alerts Monitor
+
+on:
+  workflow_call:
+    inputs:
+      helper_ref:
+        description: Immutable 40-char commit SHA of littledog-inds/.github to check out scripts/security-alerts-monitor.mjs from
+        required: true
+        type: string
+      environment:
+        description: Optional GitHub Environment name (e.g. security-monitor) for environment-scoped protection rules and secrets
+        required: false
+        type: string
+        default: ''
+      default_branch:
+        description: Default branch name for Code Scanning alert queries and tracking issue title
+        required: false
+        type: string
+        default: 'main'
+      issue_labels:
+        description: Comma-separated labels applied when opening the tracking issue
+        required: false
+        type: string
+        default: 'type: chore,priority: P1'
+      issue_assignees:
+        description: Comma-separated GitHub logins assigned when opening the tracking issue (empty for none)
+        required: false
+        type: string
+        default: 'ookla-ariel-ride'
+    secrets:
+      SECURITY_ALERTS_TOKEN:
+        description: 'Optional fine-grained PAT with "Secret scanning alerts: read" (GITHUB_TOKEN cannot read secret scanning alerts)'
+        required: false
+
+permissions: {}
+
+jobs:
+  monitor:
+    name: Track open security alerts
+    # Always run from the configured default branch: this job holds issues: write and an optional PAT.
+    if: github.ref == format('refs/heads/{0}', inputs.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      security-events: read
+      vulnerability-alerts: read
+    concurrency:
+      group: reusable-security-alerts-monitor-${{ github.repository }}
+      cancel-in-progress: false
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Validate pinned helper commit SHA
+        id: ref
+        shell: bash
+        env:
+          HELPER_REF: ${{ inputs.helper_ref }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$HELPER_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "helper_ref must be a full 40-character lowercase commit SHA of littledog-inds/.github" >&2
+            exit 1
+          fi
+          printf 'rev=%s\n' "$HELPER_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout shared security monitor helper at pinned commit SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: littledog-inds/.github
+          ref: ${{ steps.ref.outputs.rev }}
+          path: .security-monitor-kit
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Sync the security alerts tracking issue
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SECURITY_ALERTS_TOKEN: ${{ secrets.SECURITY_ALERTS_TOKEN }}
+          DEFAULT_BRANCH: ${{ inputs.default_branch }}
+          ISSUE_LABELS: ${{ inputs.issue_labels }}
+          ISSUE_ASSIGNEES: ${{ inputs.issue_assignees }}
+        run: node "${GITHUB_WORKSPACE}/.security-monitor-kit/scripts/security-alerts-monitor.mjs"
