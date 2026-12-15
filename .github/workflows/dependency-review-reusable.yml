@@ -1,0 +1,59 @@
+name: Reusable Dependency Review
+
+on:
+  workflow_call:
+    inputs:
+      fail_on_severity:
+        description: Minimum vulnerability severity that fails GitHub Dependency Review
+        required: false
+        type: string
+        default: 'moderate'
+      forbid_runtime_deps:
+        description: Fail when package.json declares any runtime, peer, optional, or bundled dependencies
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  dependency-review:
+    name: Dependency Review
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    concurrency:
+      group: reusable-dependency-review-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run GitHub Dependency Review
+        if: github.event_name == 'pull_request'
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: ${{ inputs.fail_on_severity }}
+
+      - name: Verify zero runtime npm dependencies
+        if: ${{ inputs.forbid_runtime_deps }}
+        shell: bash
+        run: |
+          # shellcheck disable=SC2016 # single quotes are intentional: the text must not expand
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const bad = ["dependencies", "optionalDependencies", "peerDependencies", "bundleDependencies", "bundledDependencies"]
+              .filter((field) => {
+                const v = pkg[field];
+                return Array.isArray(v) ? v.length > 0 : v && typeof v === "object" && Object.keys(v).length > 0;
+              });
+            if (bad.length > 0) {
+              console.error(`Zero-dependency invariant violated: non-empty ${bad.join(", ")}`);
+              process.exit(1);
+            }
+            console.log("Zero runtime/peer/optional/bundled dependencies verified.");
+          '

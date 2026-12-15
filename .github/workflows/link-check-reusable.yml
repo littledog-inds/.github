@@ -1,0 +1,45 @@
+name: Reusable Link Check
+
+on:
+  workflow_call:
+    inputs:
+      args:
+        description: Arguments passed to lychee (config, flags, and file globs)
+        required: false
+        type: string
+        default: '--no-progress README.md'
+      fail:
+        description: Fail the workflow when broken links are found
+        required: false
+        type: boolean
+        default: true
+      job_summary:
+        description: Write a link-check report to the GitHub Actions job summary
+        required: false
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  link-check:
+    name: Check links (lychee)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    concurrency:
+      group: reusable-link-check-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check links
+        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
+        with:
+          args: ${{ inputs.args }}
+          fail: ${{ inputs.fail }}
+          jobSummary: ${{ inputs.job_summary }}

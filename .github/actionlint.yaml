@@ -1,0 +1,6 @@
+# actionlint 1.7.12 does not yet know these GITHUB_TOKEN permission scopes.
+# Keep each ignore scoped to the single workflow file and message that needs it.
+paths:
+  .github/workflows/security-alerts-monitor-reusable.yml:
+    ignore:
+      - 'unknown permission scope "vulnerability-alerts"'
