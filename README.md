@@ -11,8 +11,9 @@ Account-wide GitHub community health files, universal issue label taxonomy, and 
 - **`.github/workflows/triage-agentic-template.md`** — Layer 2 deep AI triage template for **GitHub Agentic Workflows (`github/gh-aw` + GitHub Copilot)**: inspects repo code read-only, scores ICE, posts structured root-cause analysis and suggested titles/acceptance criteria in a comment (non-destructive — never overwrites human-authored issue bodies), and explicitly attributes every automated triage comment to GitHub Actions / Copilot.
 - **`.github/workflows/pr-ac-gate-reusable.yml` & `scripts/pr-lifecycle-ac.mjs`** — PR lifecycle and independent acceptance-criteria gate (`pull_request`; `contents: read`, `issues: read`, `pull-requests: write`, `models: read`). Exempts configured bot authors and maintainer same-repo release PRs, checks for a same-repo closing issue reference (`Closes`/`Fixes`/`Resolves #N`) and triage completeness (`type:*`, `priority:*`, `effort:*`, open milestone, no `triage: needed`), extracts acceptance-criteria checklist items, redacts personal paths and common secret patterns from the PR diff before inference (review diffs for non-standard credentials before enabling external evaluators on private repos), and evaluates every criterion independently via TypeSafe Jev (optional `typesafe_api_key` secret) with zero-secret GitHub Models fallback. Upserts one attributed `<!-- hm-ac-gate -->` PR comment containing the verdict table and compact SHA-256 criterion-hash metadata (`<!-- hm-ac-gate-data:{...} -->`). Supports `enforce_lifecycle` (default `true`), `enforce_ac` (default `false` for shadow calibration), and `waiver_label` (default `ac: waived`). Pass the immutable 40-char commit SHA as `helper_ref`.
 - **`.github/workflows/pr-ac-checkoff-reusable.yml` & `scripts/pr-lifecycle-ac.mjs`** — Post-merge acceptance-criteria checkoff (`pull_request_target` `closed` when merged and same-repo; `actions: read`, `issues: write`, `pull-requests: read`; never checks out PR code). Atomically verifies the `<!-- hm-ac-gate -->` comment body, bot author, and last editor via GraphQL and validates the recorded `runId` against the GitHub Actions Runs API (`pr-ac-gate-reusable.yml` on `pull_request` for the exact merged `head.sha` and `base.sha`), checks off `- [x]` on each closed linked issue only for verified `PASS` criterion hashes while preserving all other markdown and skipping overwrites on concurrent edits, and posts a size-bounded attributed `<!-- hm-ac-checkoff-warning -->` comment on the issue when any criterion lacks a verified `PASS`. Pass the immutable 40-char commit SHA as `helper_ref`.
+- **`.gitignore`** — Standard `littledog-inds` baseline `.gitignore` covering `.env*` (preserving `.env.example`), key/certificate files, credential filenames (`auth.json`, `oauth_creds.json`, `*credentials*.json`), OS junk, local agentic configs, and `node_modules/` / logs.
 - **`labels.json`** — Universal label taxonomy (`type:`, `priority: P0..P3`, `effort: S..XL`, `status:`, `triage: needed`, `owner request`, `outcome:`).
-- **`scripts/bootstrap-repo.ps1` / `scripts/bootstrap-repo.sh`** — One-command repo setup to sync universal labels, optionally prune unused/unmodified overlapping GitHub default labels by GraphQL ID (`-PruneDefaults` / `--prune-defaults` during an exclusive/new-repo setup window; skips customized labels, in-use labels, or repos with Discussions enabled), sync optional per-repo `area:*` labels, and write the caller `.github/workflows/triage.yml`.
+- **`scripts/bootstrap-repo.ps1` / `scripts/bootstrap-repo.sh`** — One-command repo setup to sync universal labels, optionally prune unused/unmodified overlapping GitHub default labels by GraphQL ID (`-PruneDefaults` / `--prune-defaults` during an exclusive/new-repo setup window; skips customized labels, in-use labels, or repos with Discussions enabled), sync optional per-repo `area:*` labels, write the caller `.github/workflows/triage.yml`, and scaffold or non-destructively sync the baseline `.gitignore` (`-WriteGitignoreTo` / `--write-gitignore`, with `-ForceGitignore` / `--force-gitignore` for full replacement).
 
 ## Wire a Repository
 
@@ -22,7 +23,8 @@ PowerShell:
 pwsh -NoProfile -File .\scripts\bootstrap-repo.ps1 `
   -Repo littledog-inds/<repo> `
   -AreaLabels "cli,tui,core" `
-  -WriteWorkflowTo ..\path\to\repo\.github\workflows\triage.yml
+  -WriteWorkflowTo ..\path\to\repo\.github\workflows\triage.yml `
+  -WriteGitignoreTo ..\path\to\repo\.gitignore
 ```
 
 Bash:
@@ -30,5 +32,6 @@ Bash:
 ```bash
 bash ./scripts/bootstrap-repo.sh littledog-inds/<repo> \
   --write-workflow ../path/to/repo/.github/workflows/triage.yml \
+  --write-gitignore ../path/to/repo/.gitignore \
   cli tui core
 ```

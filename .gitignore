@@ -1,0 +1,90 @@
+# Standard littledog-inds baseline .gitignore
+# Dependencies & package artifacts
+node_modules/
+*.tgz
+.npm/
+.pnp.*
+
+# Logs, coverage & temp files
+*.log
+npm-debug.log*
+coverage/
+.nyc_output/
+*.lcov
+lcov.info
+tmp/
+*.tmp
+*.bak
+*.old
+
+# Environment & local secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+auth.json
+oauth_creds.json
+*credentials*.json
+
+# Editor & IDE metadata
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
+*~
+
+# OS junk
+.DS_Store
+._*
+.Spotlight-V100
+.metadata_never_index
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+desktop.ini
+*Zone.Identifier
+
+# Agentic harness configs, plans, specs, caches, transcripts, memory banks & worktrees (local-only)
+AGENTS.md
+AGENTS.local.md
+AGENTS.override.md
+CLAUDE.md
+CLAUDE.local.md
+CLAUDE.override.md
+GEMINI.md
+SOUL.md
+.hermes.md
+*.local.md
+*.override.md
+.cursorrules
+.windsurfrules
+.clinerules
+.aider*
+.agents/
+.serena
+memory-bank/
+.claude/
+.codex/
+.cursor/
+.opencode/
+.gemini/
+.hermes/
+.grok/
+.goose/
+.cline/
+.windsurf/
+.herdr/
+.pi/
+.superpowers/
+docs/superpowers/
+.worktrees/
+worktrees/
+
+# tokenade — per-project cache / scaffold flag / dedup refs
+.tokenade/
+.gitignore.tokenade-original
+.fastembed_cache/
