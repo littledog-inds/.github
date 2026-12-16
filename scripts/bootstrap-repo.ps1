@@ -311,9 +311,11 @@ concurrency:
 jobs:
   pr-ac-gate:
     permissions:
+      checks: read
       contents: read
       issues: read
       pull-requests: write
+      statuses: read
       models: read
     uses: littledog-inds/.github/.github/workflows/pr-ac-gate-reusable.yml@__PINNED_SHA__ # main
     with:

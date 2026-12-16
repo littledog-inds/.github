@@ -48,9 +48,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      checks: read
       contents: read
       issues: read
       pull-requests: write
+      statuses: read
       models: read
     concurrency:
       group: reusable-pr-ac-gate-${{ github.repository }}-${{ inputs.pr_number }}
