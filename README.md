@@ -1,21 +1,43 @@
 # littledog-inds/.github
 
-Account-wide GitHub community health files, universal issue label taxonomy, and reusable issue triage workflow.
+Account-wide GitHub community health defaults, universal issue label taxonomy, bootstrap tooling, and SHA-pinned reusable governance and security workflows.
 
-## What's Included
+## Community Health & Repo Defaults
 
-- **`.github/ISSUE_TEMPLATE/` & `.github/pull_request_template.md`** — Inherited automatically by any public repo under `littledog-inds` that does not define its own templates.
-- **`.github/workflows/triage-reusable.yml`** — Reusable workflow that keeps `triage: needed` on any open issue missing a `priority: *` or `effort: *` label (or an open milestone when the repository has open milestones) and removes it once satisfied.
-- **`.github/workflows/issue-hygiene-reusable.yml` & `scripts/issue-hygiene.mjs`** — Layer 1 zero-cost deterministic GitHub Action: performs non-destructive detection of personal home-directory usernames (`/Users/<user>`, `/home/<user>`, `C:\Users\<user>`) on authorized maintainer issues/comments and posts/updates a warning comment advising manual redaction (avoiding unconditional body overwrites; redact diagnostics client-side before posting whenever disclosure must be prevented), auto-moderates high-confidence malware/ClickFix spam comments from untrusted accounts (deleting comments, falling back to GraphQL `minimizeComment(classifier: SPAM)` on 403/422, and auto-locking repeated spam raids with a redacted audit note), infers existing `area:*` labels from diagnostic blocks, and flags likely duplicate open issues. Pass the immutable 40-char commit SHA as `helper_ref`.
-- **`.github/workflows/ai-triage-reusable.yml` & `scripts/ai-triage.mjs`** — Layer 2 zero-secret automated AI triage via **GitHub Models** (`models: read` + `${{ github.token }}`): inspects compact repo context read-only, redacts personal paths before inference and before posting, scores ICE deterministically with higher default priority floors for `type: bug` (`P1` for `impact >= 3`, `P2` for `impact <= 2`) and `github-actions[bot]` Fuzz Monkey / QAos Monkey issues (`P0` when `is_p0` is true and `impact >= 4`, otherwise minimum `P1`, routed to the active release milestone), applies validated `type:*`, `area:*`, `priority:*`, `effort:*` labels, milestone, and owner/maintainer assignee, upserts an attributed `<!-- hm-gh-models-triage -->` comment, and removes `triage: needed` once satisfied. Supports `trigger_mode: opened`, `command` (`/triage` re-runs; callers must gate on maintainer `author_association` and pass `comment_id`), and `sweep` (bounded via `max_sweep_issues`, default `5`, clamped `1..10`) to safely triage open `triage: needed` issues authored by `OWNER`, trusted `MEMBER`, or `github-actions[bot]` without overwriting existing exclusive labels. Pass the immutable 40-char commit SHA as `helper_ref`.
-- **`.github/workflows/triage-agentic-template.md`** — Layer 2 deep AI triage template for **GitHub Agentic Workflows (`github/gh-aw` + GitHub Copilot)**: inspects repo code read-only, scores ICE, posts structured root-cause analysis and suggested titles/acceptance criteria in a comment (non-destructive — never overwrites human-authored issue bodies), and explicitly attributes every automated triage comment to GitHub Actions / Copilot.
-- **`.github/workflows/pr-ac-gate-reusable.yml` & `scripts/pr-lifecycle-ac.mjs`** — PR lifecycle and independent acceptance-criteria gate (`pull_request`; `contents: read`, `issues: read`, `pull-requests: write`, `models: read`). Exempts configured bot authors and maintainer same-repo release PRs, checks for a same-repo closing issue reference (`Closes`/`Fixes`/`Resolves #N`) and triage completeness (`type:*`, `priority:*`, `effort:*`, open milestone, no `triage: needed`), extracts acceptance-criteria checklist items, redacts personal paths and common secret patterns from the PR diff before inference (review diffs for non-standard credentials before enabling external evaluators on private repos), and evaluates every criterion independently via TypeSafe Jev (optional `typesafe_api_key` secret) with zero-secret GitHub Models fallback. Upserts one attributed `<!-- hm-ac-gate -->` PR comment containing the verdict table and compact SHA-256 criterion-hash metadata (`<!-- hm-ac-gate-data:{...} -->`). Supports `enforce_lifecycle` (default `true`), `enforce_ac` (default `false` for shadow calibration), and `waiver_label` (default `ac: waived`). Pass the immutable 40-char commit SHA as `helper_ref`.
-- **`.github/workflows/pr-ac-checkoff-reusable.yml` & `scripts/pr-lifecycle-ac.mjs`** — Post-merge acceptance-criteria checkoff (`pull_request_target` `closed` when merged and same-repo; `actions: read`, `issues: write`, `pull-requests: read`; never checks out PR code). Atomically verifies the `<!-- hm-ac-gate -->` comment body, bot author, and last editor via GraphQL and validates the recorded `runId` against the GitHub Actions Runs API (`pr-ac-gate-reusable.yml` on `pull_request` for the exact merged `head.sha` and `base.sha`), checks off `- [x]` on each closed linked issue only for verified `PASS` criterion hashes while preserving all other markdown and skipping overwrites on concurrent edits, and posts a size-bounded attributed `<!-- hm-ac-checkoff-warning -->` comment on the issue when any criterion lacks a verified `PASS`. Pass the immutable 40-char commit SHA as `helper_ref`.
-- **`.gitignore`** — Standard `littledog-inds` baseline `.gitignore` covering `.env*` (preserving `.env.example`), key/certificate files, credential filenames (`auth.json`, `oauth_creds.json`, `*credentials*.json`), OS junk, local agentic configs, and `node_modules/` / logs.
+- **`.github/ISSUE_TEMPLATE/` & `.github/pull_request_template.md`** — Inherited automatically by any public repo under `littledog-inds` that does not define its own templates (issue forms emit `### Acceptance Criteria`; PR template prefills `Closes #N`, which `pr-ac-gate-reusable.yml` enforces).
+- **`.github/release.yml`** — Universal release notes categories mapped to `type:*` and `accessibility` labels.
+- **`.github/copilot-instructions.md`** — Org-wide Copilot PR code review guidance (immutable SHA pinning, minimal permissions, `actionlint`/`zizmor`, universal taxonomy).
+- **`SECURITY.md` & `CONTRIBUTING.md`** — Private Vulnerability Reporting and org contribution standards.
+- **`.gitignore`** — Standard baseline `.gitignore` covering `.env*` (preserving `.env.example`), key/certificate files, credential filenames (`auth.json`, `oauth_creds.json`, `*credentials*.json`), OS junk, local agentic configs, and `node_modules/` / logs.
 - **`labels.json`** — Universal label taxonomy (`type:`, `priority: P0..P3`, `effort: S..XL`, `status:`, `triage: needed`, `owner request`, `outcome:`).
-- **`scripts/bootstrap-repo.ps1` / `scripts/bootstrap-repo.sh`** — One-command repo setup to sync universal labels, optionally prune unused/unmodified overlapping GitHub default labels by GraphQL ID (`-PruneDefaults` / `--prune-defaults` during an exclusive/new-repo setup window; skips customized labels, in-use labels, or repos with Discussions enabled), sync optional per-repo `area:*` labels, write the caller `.github/workflows/triage.yml`, and scaffold or non-destructively sync the baseline `.gitignore` (`-WriteGitignoreTo` / `--write-gitignore`, with `-ForceGitignore` / `--force-gitignore` for full replacement).
 
-## Wire a Repository
+## Reusable Workflows
+
+Always pin callers to an immutable 40-character commit SHA of `littledog-inds/.github` (never `@main` or a moving tag), pass that same SHA as `helper_ref` where required, and never use `secrets: inherit`.
+
+### Issue & PR Lifecycle
+- **`triage-reusable.yml`** — Keeps `triage: needed` on open issues missing `priority:*` or `effort:*` (or an open milestone when the repository has open milestones) and applies `outcome:*` labels on close.
+- **`issue-hygiene-reusable.yml` & `scripts/issue-hygiene.mjs`** — Layer 1 zero-cost hygiene: detects personal home-directory usernames non-destructively, moderates high-confidence spam raids, infers `area:*` labels, and flags likely duplicates.
+- **`ai-triage-reusable.yml` & `scripts/ai-triage.mjs`** — Layer 2 zero-secret AI triage via GitHub Models (`models: read` + `github.token`): deterministic ICE scoring, bug/Fuzz Monkey priority floors, `opened`, `command` (`/triage` re-runs; callers must gate on maintainer `author_association` and pass `comment_id` for independent verification), and bounded `sweep` modes.
+- **`triage-agentic-template.md`** — Reference template for deep read-only GitHub Agentic Workflows triage.
+- **`pr-ac-gate-reusable.yml` & `scripts/pr-lifecycle-ac.mjs`** — Enforces linked closing issue triage completeness and independently evaluates acceptance criteria via TypeSafe Jev (optional `typesafe_api_key`) with GitHub Models fallback, including read-only CI check-run/status evidence (`checks: read`, `statuses: read`, 90s bounded pending-CI wait).
+- **`pr-ac-checkoff-reusable.yml` & `scripts/pr-lifecycle-ac.mjs`** — Post-merge checkoff (`pull_request_target` `closed`, merged same-repo PRs only; never checks out PR code): verifies the `github-actions[bot]` gate comment and run provenance, checks off `- [x]` for verified `PASS` criteria with 3-attempt concurrent-edit retry, and warns on unverified criteria.
+- **`pr-milestone-sync-reusable.yml` & `scripts/pr-milestone-sync.mjs`** — Copies milestone and category labels (`type:*`, `area:*`, `priority:*`, `accessibility`) from linked `Closes`/`Fixes`/`Resolves #N` issues onto PRs without overwriting manual metadata or copying lifecycle labels.
+- **`pr-operational-labels-reusable.yml` & `scripts/pr-operational-labels.mjs`** — Syncs `status: blocked` and `pr: needs-rebase` on open PRs using per-PR `cancel-in-progress: true` concurrency groups to prevent trigger storms.
+- **`milestone-rebalance-reusable.yml` & `scripts/milestone-rebalance.mjs`** — Daily hybrid milestone rebalancer reading per-repo `.github/milestone-budget.json` (sparse-checked out from the default branch) with digest-bound `/apply-milestones <12-char-digest>` maintainer approval.
+
+### Security & Hygiene
+- **`secrets-reusable.yml`** — Gitleaks raw + UTF-16 blob scan on `pull_request_target` and `push: main` (never runs PR code).
+- **`actionlint-reusable.yml`** — SHA-verified `actionlint` workflow linter.
+- **`zizmor-reusable.yml`** — Offline workflow security analysis via `zizmor`.
+- **`security-alerts-monitor-reusable.yml` & `scripts/security-alerts-monitor.mjs`** — Keeps a single deduplicated tracking issue open while readable alert sources (Code Scanning, Dependabot, and Secret Scanning when `SECURITY_ALERTS_TOKEN` with `Secret scanning alerts: read` is supplied) report open alerts.
+- **`scorecard-reusable.yml`** — OpenSSF Scorecard analysis and SARIF upload.
+- **`dependency-review-reusable.yml`** — Dependency advisory gate (`fail_on_severity`, default `moderate`) with optional `forbid_runtime_deps` boolean input for zero-dependency packages.
+- **`link-check-reusable.yml`** — Markdown documentation link checker via Lychee.
+
+## Bootstrap a Repository
+
+`scripts/bootstrap-repo.ps1` and `scripts/bootstrap-repo.sh` sync universal labels, optional `area:*` labels, the baseline `.gitignore`, and the standard SHA-pinned caller workflow suite (`triage`, `issue-hygiene`, `ai-triage`, `pr-milestone-sync`, `pr-ac-gate`, `pr-ac-checkoff`, `secrets`, `actionlint`, `zizmor`) using atomic per-file writes and idempotent skip-existing defaults (supports `-DryRun` / `--dry-run`, `-PinSha` / `--pin-sha`, and `-ForceWorkflows` / `--force-workflows`).
 
 PowerShell:
 
@@ -23,7 +45,8 @@ PowerShell:
 pwsh -NoProfile -File .\scripts\bootstrap-repo.ps1 `
   -Repo littledog-inds/<repo> `
   -AreaLabels "cli,tui,core" `
-  -WriteWorkflowTo ..\path\to\repo\.github\workflows\triage.yml `
+  -WriteWorkflowSuiteTo ..\path\to\repo\.github\workflows `
+  -PinSha <40-char-sha> `
   -WriteGitignoreTo ..\path\to\repo\.gitignore
 ```
 
@@ -31,7 +54,8 @@ Bash:
 
 ```bash
 bash ./scripts/bootstrap-repo.sh littledog-inds/<repo> \
-  --write-workflow ../path/to/repo/.github/workflows/triage.yml \
+  --write-workflow-suite ../path/to/repo/.github/workflows \
+  --pin-sha <40-char-sha> \
   --write-gitignore ../path/to/repo/.gitignore \
   cli tui core
 ```
