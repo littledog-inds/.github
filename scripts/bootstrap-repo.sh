@@ -387,12 +387,15 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       actions: read
+      checks: read
       issues: write
       pull-requests: read
     uses: littledog-inds/.github/.github/workflows/pr-ac-checkoff-reusable.yml@__PINNED_SHA__ # main
     with:
       pr_number: ${{ format('{0}', github.event.pull_request.number) }}
       helper_ref: '__PINNED_SHA__'
+    secrets:
+      typesafe_api_key: ${{ secrets.TYPESAFE_API_KEY }}
 EOF
 )"
       ;;

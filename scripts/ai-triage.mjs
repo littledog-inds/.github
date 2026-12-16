@@ -149,6 +149,17 @@ function isAuthorizedActor(resource, trustedLogins) {
  *   also verifies the comment belongs to the issue and the commenter is `OWNER` or trusted `MEMBER`.
  * - `sweep`: allows open non-PR issues authored by `OWNER`, trusted `MEMBER`, or `github-actions[bot]`.
  */
+export function isExemptBotMetaIssue(issue) {
+  if (!issue || typeof issue !== 'object') return false;
+  if (!isGithubActionsBot(issue)) return false;
+  const labels = (Array.isArray(issue.labels) ? issue.labels : []).map((l) =>
+    (typeof l === 'string' ? l : String(l?.name || '')).trim().toLowerCase()
+  );
+  if (labels.includes('chore: milestone-rebalance')) return true;
+  if (String(issue.body || '').includes('<!-- hm-milestone-rebalance -->')) return true;
+  return false;
+}
+
 export function isAuthorizedTrigger({
   issue,
   triggerMode = 'opened',
@@ -170,6 +181,7 @@ export function isAuthorizedTrigger({
     return true;
   }
   if (mode === 'sweep') {
+    if (isExemptBotMetaIssue(issue)) return false;
     return isAuthorizedActor(issue, trustedLogins) || isGithubActionsBot(issue);
   }
   if (mode !== 'opened') return false;
@@ -720,10 +732,27 @@ function isRateLimitResponse(res, errText) {
   return /\b(?:secondary\s+)?rate\s+limit\b/i.test(errText);
 }
 
+export async function parseJsonResponseSafe(res, label, { allowPlainOk = false } = {}) {
+  if (res.status === 204) return null;
+  const rawText = await res.text().catch(() => '');
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) return null;
+  if (allowPlainOk && /^ok$/i.test(trimmed)) return {};
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const err = new Error(`${label} returned non-JSON response (${res.status}): ${trimmed.slice(0, 120)}`);
+    err.status = res.status;
+    err.isTransientNonJson = true;
+    throw err;
+  }
+}
+
 async function ghFetchWithHeaders(token, apiPathOrUrl, opts = {}) {
   const url = apiPathOrUrl.startsWith('https://') ? apiPathOrUrl : `${GITHUB_API_BASE}${apiPathOrUrl}`;
+  const method = String(opts.method || 'GET').toUpperCase();
   const res = await fetch(url, {
-    method: opts.method || 'GET',
+    method,
     headers: {
       Authorization: `Bearer ${token}`,
       Accept: 'application/vnd.github+json',
@@ -734,7 +763,7 @@ async function ghFetchWithHeaders(token, apiPathOrUrl, opts = {}) {
   });
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
-    const err = new Error(`GitHub API ${opts.method || 'GET'} ${url} failed (${res.status}): ${errText.slice(0, 300)}`);
+    const err = new Error(`GitHub API ${method} ${url} failed (${res.status}): ${errText.slice(0, 300)}`);
     err.status = res.status;
     err.isRateLimited = isRateLimitResponse(res, errText);
     throw err;
@@ -743,7 +772,8 @@ async function ghFetchWithHeaders(token, apiPathOrUrl, opts = {}) {
   const link = res.headers.get('link') || '';
   const nextMatch = /<([^>]+)>;\s*rel="next"/.exec(link);
   const nextUrl = nextMatch && nextMatch[1].startsWith(`${GITHUB_API_BASE}/`) ? nextMatch[1] : null;
-  return { data: await res.json(), nextUrl };
+  const data = await parseJsonResponseSafe(res, `GitHub API ${method} ${url}`, { allowPlainOk: method !== 'GET' });
+  return { data, nextUrl };
 }
 
 async function ghFetch(token, apiPath, opts = {}) {
@@ -815,42 +845,56 @@ function buildPrompts({ repo, issueNumber, redactedTitle, redactedBody, repoLabe
   return { systemPrompt, userPrompt: userParts.join('\n') };
 }
 
-async function callGitHubModels(token, model, systemPrompt, userPrompt) {
-  const res = await fetch(GITHUB_MODELS_ENDPOINT, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/vnd.github+json',
-      'X-GitHub-Api-Version': '2022-11-28',
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model,
-      temperature: 0.1,
-      max_tokens: 900,
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
-      ],
-    }),
-    signal: AbortSignal.timeout(30000),
-  });
+async function callGitHubModels(token, model, systemPrompt, userPrompt, { maxAttempts = 2, retryDelayMs = 1500 } = {}) {
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await fetch(GITHUB_MODELS_ENDPOINT, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github+json',
+          'X-GitHub-Api-Version': '2022-11-28',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 0.1,
+          max_tokens: 900,
+          response_format: { type: 'json_object' },
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+        }),
+        signal: AbortSignal.timeout(30000),
+      });
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    const err = new Error(`GitHub Models API failed (${res.status}): ${errText.slice(0, 300)}`);
-    err.status = res.status;
-    err.isRateLimited = isRateLimitResponse(res, errText);
-    throw err;
-  }
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        const err = new Error(`GitHub Models API failed (${res.status}): ${errText.slice(0, 300)}`);
+        err.status = res.status;
+        err.isRateLimited = isRateLimitResponse(res, errText);
+        throw err;
+      }
 
-  const data = await res.json();
-  const content = data?.choices?.[0]?.message?.content;
-  if (typeof content !== 'string' || !content.trim()) {
-    throw new Error('GitHub Models API returned no message content');
+      const data = await parseJsonResponseSafe(res, 'GitHub Models API', { allowPlainOk: false });
+      const content = data?.choices?.[0]?.message?.content;
+      if (typeof content !== 'string' || !content.trim()) {
+        throw new Error('GitHub Models API returned no message content');
+      }
+      return content;
+    } catch (err) {
+      lastErr = err;
+      const retryable = Boolean(err?.isTransientNonJson || (Number(err?.status) >= 500 && Number(err?.status) < 600));
+      if (attempt < maxAttempts && retryable && !err?.isRateLimited) {
+        if (retryDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+        continue;
+      }
+      throw err;
+    }
   }
-  return content;
+  throw lastErr;
 }
 
 async function triageSingleIssue({

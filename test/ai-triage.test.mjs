@@ -8,6 +8,8 @@ import {
   DEFAULT_MODEL,
   validateModelId,
   isFuzzMonkeyIssue,
+  isExemptBotMetaIssue,
+  parseJsonResponseSafe,
   parseMaxSweepIssues,
   isMatchingRepoIssue,
   isAuthorizedTrigger,
@@ -1035,4 +1037,36 @@ test('runCli sweep mode counts failed inference attempts against MAX_SWEEP_ISSUE
     }
     Object.assign(process.env, savedEnv);
   }
+});
+
+test('isExemptBotMetaIssue skips milestone-rebalance proposals in sweep mode and parseJsonResponseSafe handles plain-text OK', async () => {
+  const rebalanceByLabel = {
+    number: 1040,
+    state: 'open',
+    user: { login: 'github-actions[bot]' },
+    author_association: 'NONE',
+    labels: [{ name: 'triage: needed' }, { name: 'chore: milestone-rebalance' }],
+    body: 'Proposal',
+  };
+  const rebalanceByMarker = {
+    number: 1041,
+    state: 'open',
+    user: { login: 'github-actions[bot]' },
+    author_association: 'NONE',
+    labels: [{ name: 'triage: needed' }],
+    body: '<!-- hm-milestone-rebalance -->\nProposal',
+  };
+  assert.equal(isExemptBotMetaIssue(rebalanceByLabel), true);
+  assert.equal(isExemptBotMetaIssue(rebalanceByMarker), true);
+  assert.equal(isAuthorizedTrigger({ issue: rebalanceByLabel, triggerMode: 'sweep' }), false);
+  assert.equal(isAuthorizedTrigger({ issue: rebalanceByMarker, triggerMode: 'sweep' }), false);
+
+  const okMutationRes = new Response('OK\n', { status: 200, headers: { 'Content-Type': 'text/plain' } });
+  assert.deepEqual(await parseJsonResponseSafe(okMutationRes, 'mutation', { allowPlainOk: true }), {});
+
+  const okModelsRes = new Response('OK\n', { status: 200, headers: { 'Content-Type': 'text/plain' } });
+  await assert.rejects(
+    () => parseJsonResponseSafe(okModelsRes, 'GitHub Models API', { allowPlainOk: false }),
+    (err) => err?.isTransientNonJson === true && /GitHub Models API returned non-JSON response \(200\): OK/.test(err.message)
+  );
 });
