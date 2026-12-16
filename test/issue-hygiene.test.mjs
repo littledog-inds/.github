@@ -154,15 +154,15 @@ test('parseOptionalCommentId and isAuthenticBotHygieneComment enforce strict val
 });
 
 test('parseTrustedLogins and isAuthorizedMaintainer recognize OWNER and configured org MEMBER admins only', () => {
-  const trusted = parseTrustedLogins('Ookla-Ariel-Ride, invalid login!, second-admin');
-  assert.deepEqual([...trusted], ['ookla-ariel-ride', 'second-admin']);
+  const trusted = parseTrustedLogins('ariel-ookla-ride, invalid login!, second-admin');
+  assert.deepEqual([...trusted], ['ariel-ookla-ride', 'second-admin']);
   assert.equal(isAuthorizedMaintainer({ author_association: 'OWNER', user: { login: 'anyone' } }, new Set()), true);
   assert.equal(
-    isAuthorizedMaintainer({ author_association: 'MEMBER', user: { login: 'ookla-ariel-ride' } }, trusted),
+    isAuthorizedMaintainer({ author_association: 'MEMBER', user: { login: 'ariel-ookla-ride' } }, trusted),
     true
   );
   assert.equal(
-    isAuthorizedMaintainer({ author_association: 'COLLABORATOR', user: { login: 'ookla-ariel-ride' } }, trusted),
+    isAuthorizedMaintainer({ author_association: 'COLLABORATOR', user: { login: 'ariel-ookla-ride' } }, trusted),
     true
   );
   assert.equal(
@@ -174,7 +174,7 @@ test('parseTrustedLogins and isAuthorizedMaintainer recognize OWNER and configur
     false
   );
   assert.equal(
-    isAuthorizedMaintainer({ author_association: 'CONTRIBUTOR', user: { login: 'ookla-ariel-ride' } }, trusted),
+    isAuthorizedMaintainer({ author_association: 'CONTRIBUTOR', user: { login: 'ariel-ookla-ride' } }, trusted),
     false
   );
 });
@@ -233,12 +233,12 @@ test('detectMaliciousSpamComment avoids false positives on official Windows/Unix
     assert.equal(detectMaliciousSpamComment(sample), null, `Unexpected match on benign text: ${sample}`);
   }
 
-  const trusted = parseTrustedLogins('ookla-ariel-ride');
+  const trusted = parseTrustedLogins('ariel-ookla-ride');
   assert.equal(isUntrustedCommenter({ author_association: 'NONE', user: { login: 'BrandMizukage' } }, trusted), true);
   assert.equal(isUntrustedCommenter({ author_association: 'FIRST_TIME_CONTRIBUTOR', user: { login: 'spammer' } }, trusted), true);
   assert.equal(isUntrustedCommenter({ author_association: 'FIRST_TIMER', user: { login: 'newbie' } }, trusted), true);
-  assert.equal(isUntrustedCommenter({ author_association: 'OWNER', user: { login: 'ookla-ariel-ride' } }, trusted), false);
-  assert.equal(isUntrustedCommenter({ author_association: 'MEMBER', user: { login: 'ookla-ariel-ride' } }, trusted), false);
+  assert.equal(isUntrustedCommenter({ author_association: 'OWNER', user: { login: 'ariel-ookla-ride' } }, trusted), false);
+  assert.equal(isUntrustedCommenter({ author_association: 'MEMBER', user: { login: 'ariel-ookla-ride' } }, trusted), false);
   assert.equal(isUntrustedCommenter({ author_association: 'MEMBER', user: { login: 'other-member' } }, trusted), false);
   assert.equal(isUntrustedCommenter({ author_association: 'COLLABORATOR', user: { login: 'collab' } }, trusted), false);
   assert.equal(isUntrustedCommenter({ author_association: 'CONTRIBUTOR', user: { login: 'contrib' } }, trusted), false);
@@ -246,7 +246,7 @@ test('detectMaliciousSpamComment avoids false positives on official Windows/Unix
 });
 
 test('neutralizeMaliciousComment falls back to GraphQL minimizeComment (SPAM) on 403/422 and skips maintainers', async () => {
-  const trusted = parseTrustedLogins('ookla-ariel-ride');
+  const trusted = parseTrustedLogins('ariel-ookla-ride');
   const spamComment = {
     id: 99901,
     node_id: 'IC_kwDOFakeNode123',
@@ -306,7 +306,7 @@ test('neutralizeMaliciousComment falls back to GraphQL minimizeComment (SPAM) on
   const resMember = await neutralizeMaliciousComment({
     token: 'tok',
     repo: 'littledog-inds/example',
-    comment: { ...spamComment, author_association: 'MEMBER', user: { login: 'ookla-ariel-ride' } },
+    comment: { ...spamComment, author_association: 'MEMBER', user: { login: 'ariel-ookla-ride' } },
     trustedLogins: trusted,
     fetchImpl: async () => {
       memberCalls += 1;

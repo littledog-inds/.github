@@ -681,7 +681,7 @@ describe('milestone-rebalance: CLI, dual-backend LLM, and GitHub orchestration',
               data: {
                 node: {
                   body: '/apply-milestones 000000000000',
-                  author: { login: 'ookla-ariel-ride' },
+                  author: { login: 'ariel-ookla-ride' },
                   authorAssociation: 'OWNER',
                   editor: null,
                   lastEditedAt: null,
@@ -696,7 +696,7 @@ describe('milestone-rebalance: CLI, dual-backend LLM, and GitHub orchestration',
               data: {
                 node: {
                   body: `/apply-milestones ${parseProposalPlanFromBody(fakeProposalMd).digest}`,
-                  author: { login: 'ookla-ariel-ride' },
+                  author: { login: 'ariel-ookla-ride' },
                   authorAssociation: 'OWNER',
                   editor: { login: 'other-collaborator' },
                   lastEditedAt: '2026-12-15T18:00:00Z',
@@ -711,7 +711,7 @@ describe('milestone-rebalance: CLI, dual-backend LLM, and GitHub orchestration',
               data: {
                 node: {
                   body: `/apply-milestones ${parseProposalPlanFromBody(fakeProposalMd).digest}`,
-                  author: { login: 'ookla-ariel-ride' },
+                  author: { login: 'ariel-ookla-ride' },
                   authorAssociation: 'OWNER',
                   editor: null,
                   lastEditedAt: null,

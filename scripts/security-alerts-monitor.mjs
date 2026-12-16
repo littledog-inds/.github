@@ -12,7 +12,7 @@ import {
 export const ISSUE_MARKER = '<!-- security-alerts-monitor -->';
 const STATE_RE = /<!-- security-alerts-state: (\{[^\n]*?\}) -->/;
 const DEFAULT_LABELS = ['type: chore', 'priority: P1'];
-const DEFAULT_ASSIGNEES = ['ookla-ariel-ride'];
+const DEFAULT_ASSIGNEES = ['ariel-ookla-ride'];
 const BOT_LOGIN = 'github-actions[bot]';
 const TRACKED_SEVERITIES = new Set(['medium', 'high', 'critical']);
 const REQUEST_TIMEOUT_MS = 30_000;

@@ -57,7 +57,7 @@ on:
         description: Comma-separated GitHub logins authorized as org maintainers (MEMBER) in addition to repo OWNER
         required: false
         type: string
-        default: 'ookla-ariel-ride'
+        default: 'ariel-ookla-ride'
       default_branch:
         description: Optional caller default branch name to pin budget checkout (defaults to repository default branch)
         required: false

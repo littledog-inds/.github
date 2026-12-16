@@ -20,7 +20,7 @@ on:
         description: Comma-separated GitHub logins authorized as org maintainers (MEMBER) in addition to repo OWNER
         required: false
         type: string
-        default: 'ookla-ariel-ride'
+        default: 'ariel-ookla-ride'
 
 permissions: {}
 
