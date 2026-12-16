@@ -216,6 +216,66 @@ function assertValidCallerSuite(suiteDir, expectedSha) {
     if (spec.file === 'secrets.yml') {
       assert.doesNotMatch(text, /^concurrency:/m, 'secrets.yml caller must rely on reusable job-level concurrency after base-change filter');
     }
+    if (spec.file === 'pr-ac-gate.yml') {
+      assert.match(text, /checks:\s*read/, `${spec.file}: must grant checks: read for reusable workflow`);
+      assert.match(text, /statuses:\s*read/, `${spec.file}: must grant statuses: read for reusable workflow`);
+    }
+    // Verify EVERY calling job's effective permissions (job-level override OR workflow-level default)
+    // grant the max permission level required across all jobs in the local reusable workflow.
+    const reusablePath = path.join(REPO_ROOT, '.github', 'workflows', spec.reusable);
+    assert.equal(fs.existsSync(reusablePath), true, `${spec.file}: referenced reusable workflow ${spec.reusable} must exist`);
+    {
+      const reusableText = fs.readFileSync(reusablePath, 'utf8');
+      const permRank = { none: 0, read: 1, write: 2 };
+      const parsePermMap = (body) => {
+        const map = new Map();
+        for (const m of body.matchAll(/^[ \t]+([a-z-]+):\s*(read|write|none)/gm)) {
+          map.set(m[1], m[2]);
+        }
+        return map;
+      };
+      const extractWorkflowPerms = (yml) => {
+        const block = yml.match(/^permissions:\r?\n((?:  [a-z-]+:\s*(?:read|write|none)\r?\n?)+)/m);
+        return block ? parsePermMap(block[1]) : new Map();
+      };
+      const extractJobBlocks = (yml) => {
+        const jobsIdx = yml.search(/^jobs:\r?\n/m);
+        if (jobsIdx === -1) return [];
+        const jobsBody = yml.slice(jobsIdx).replace(/^jobs:\r?\n/, '');
+        const starts = [...jobsBody.matchAll(/^  ([a-z0-9_-]+):\r?\n/gim)];
+        return starts.map((m, i) => {
+          const start = m.index;
+          const end = i + 1 < starts.length ? starts[i + 1].index : jobsBody.length;
+          return jobsBody.slice(start, end);
+        });
+      };
+      const extractEffectiveJobPerms = (yml) => {
+        const wfDefault = extractWorkflowPerms(yml);
+        return extractJobBlocks(yml).map((jobText) => {
+          if (/^    permissions:\s*\{\s*\}/m.test(jobText)) return new Map();
+          const jobBlock = jobText.match(/^    permissions:\r?\n((?:      [a-z-]+:\s*(?:read|write|none)\r?\n?)+)/m);
+          return jobBlock ? parsePermMap(jobBlock[1]) : wfDefault;
+        });
+      };
+      const maxRequired = new Map();
+      for (const perms of extractEffectiveJobPerms(reusableText)) {
+        for (const [scope, level] of perms.entries()) {
+          if ((permRank[level] ?? 0) > (permRank[maxRequired.get(scope)] ?? 0)) {
+            maxRequired.set(scope, level);
+          }
+        }
+      }
+      const callerJobs = extractEffectiveJobPerms(text);
+      assert.ok(callerJobs.length > 0, `${spec.file}: must contain at least one calling job`);
+      for (const callerPerms of callerJobs) {
+        for (const [scope, level] of maxRequired.entries()) {
+          assert.ok(
+            (permRank[callerPerms.get(scope)] ?? 0) >= (permRank[level] ?? 0),
+            `${spec.file}: every caller job's effective permissions must grant ${scope}: ${level} required by ${spec.reusable}`
+          );
+        }
+      }
+    }
   }
 }
 

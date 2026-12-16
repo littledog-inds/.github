@@ -19,6 +19,9 @@ import {
   applyVerifiedCheckoffs,
   redactForInference,
   buildBoundedPrDiff,
+  isSelfCheckName,
+  summarizeCiEvidence,
+  fetchCommitCiEvidence,
   sanitizeCellText,
   evaluateWithJev,
   evaluateWithGitHubModels,
@@ -43,6 +46,22 @@ function jsonResponse(body, status = 200, headers = {}) {
     status,
     headers: { 'Content-Type': 'application/json', ...headers },
   });
+}
+
+function actionsJobRun(
+  id,
+  name,
+  { status = 'completed', conclusion = 'success', repo = 'littledog-inds/harness-mgr', runId = 100, ...rest } = {}
+) {
+  return {
+    id,
+    name,
+    status,
+    conclusion,
+    app: { slug: 'github-actions' },
+    html_url: `https://github.com/${repo}/actions/runs/${runId}/job/${id}`,
+    ...rest,
+  };
 }
 
 function trustedRunPayload(repo, prNumber, headSha) {
@@ -583,7 +602,17 @@ test('runGate end-to-end: validates base/head/closing-ref stability, detects inc
   let postedComments = [];
   let patchedComments = [];
 
-  const makeFetch = ({ pr, livePrAfter = pr, issues, milestones, files, comments = [], jevAnswers }) => {
+  const makeFetch = ({
+    pr,
+    livePrAfter = pr,
+    issues,
+    milestones,
+    files,
+    comments = [],
+    checkRuns = [],
+    commitStatus = { state: 'pending', statuses: [] },
+    jevAnswers,
+  }) => {
     let prReads = 0;
     return async (url, init = {}) => {
       const method = init.method || 'GET';
@@ -600,6 +629,12 @@ test('runGate end-to-end: validates base/head/closing-ref stability, detects inc
         return jsonResponse({ files });
       }
       if (u.pathname === `/repos/${repo}/pulls/${pr.number}/files`) return jsonResponse(files);
+      if (u.pathname === `/repos/${repo}/commits/${pr.head.sha}/check-runs`) {
+        return jsonResponse({ total_count: checkRuns.length, check_runs: checkRuns });
+      }
+      if (u.pathname === `/repos/${repo}/commits/${pr.head.sha}/status`) {
+        return jsonResponse(commitStatus);
+      }
       if (u.pathname === `/repos/${repo}/issues/${pr.number}/comments` && method === 'GET') {
         return jsonResponse(comments);
       }
@@ -907,7 +942,7 @@ test('runCheckoff verifies GraphQL provenance, trusted workflow run, closed stat
   assert.equal(tamperPatched.length, 0);
   assert.equal(tamperWarnings.length, 1);
 
-  // Case 3: Concurrent edit between GET and PATCH -> skips PATCH and posts warning
+  // Case 3: Persistent concurrent edits across all 3 attempts -> skips PATCH and posts warning
   const concurrentPatched = [];
   const concurrentWarnings = [];
   let issueReads = 0;
@@ -946,10 +981,10 @@ test('runCheckoff verifies GraphQL provenance, trusted workflow run, closed stat
       return jsonResponse({
         number: 200,
         state: 'closed',
-        updated_at: issueReads === 1 ? '2026-12-14T10:01:00Z' : '2026-12-14T10:02:00Z',
+        updated_at: `2026-12-14T10:0${issueReads}:00Z`,
         url: `https://api.github.com/repos/${repo}/issues/200`,
         repository_url: `https://api.github.com/repos/${repo}`,
-        body: issueReads === 1 ? '## Acceptance Criteria\n- [ ] First criterion\n' : '## Acceptance Criteria\n- [ ] First criterion\nHuman note.\n',
+        body: `## Acceptance Criteria\n- [ ] First criterion\n\n## Notes\nHuman note revision ${issueReads}.\n`,
       });
     }
     if (u.pathname === `/repos/${repo}/issues/200` && method === 'PATCH') {
@@ -969,7 +1004,9 @@ test('runCheckoff verifies GraphQL provenance, trusted workflow run, closed stat
     prNumber: 55,
     fetchImpl: concurrentFetch,
     closeRetryDelayMs: 0,
+    concurrentEditRetryDelayMs: 0,
   });
+  assert.equal(issueReads, 4); // 1 initial GET + 3 retry pre-PATCH GETs
   assert.equal(concurrentPatched.length, 0);
   assert.equal(concurrentWarnings.length, 1);
   assert.equal(concurrentRes.warnedIssues[0].concurrentEditDetected, true);
@@ -1010,12 +1047,54 @@ test('reusable workflows maintain least-privilege permissions, SHA pinning, and 
     }
   }
 
+  assert.match(gateYml, /^permissions:\s*\{\}/m);
+  assert.match(gateYml, /timeout-minutes:\s*\d+/);
+  assert.match(gateYml, /checks:\s*read/);
+  assert.match(gateYml, /statuses:\s*read/);
+  assert.equal(gateYml.includes('secrets: inherit'), false, 'gate workflow must not use secrets: inherit');
+
+  assert.match(checkoffYml, /^permissions:\s*\{\}/m);
+  assert.match(checkoffYml, /timeout-minutes:\s*\d+/);
   assert.match(checkoffYml, /actions:\s*read/);
   assert.match(checkoffYml, /issues:\s*write/);
   assert.match(checkoffYml, /pull-requests:\s*read/);
   assert.match(checkoffYml, /group:\s*reusable-pr-ac-checkoff-\$\{\{\s*github\.repository\s*\}\}-\$\{\{\s*inputs\.pr_number\s*\}\}/);
   assert.equal(checkoffYml.includes('contents:'), false, 'checkoff workflow should not request contents permission');
   assert.equal(checkoffYml.includes('models:'), false, 'checkoff workflow should not request models permission');
+  assert.equal(checkoffYml.includes('secrets: inherit'), false, 'checkoff workflow must not use secrets: inherit');
+
+  // Verify bootstrap-repo.{sh,ps1} caller templates grant every permission requested by both reusable workflows
+  const extractJobPerms = (yml) => {
+    const out = new Map();
+    const block = yml.match(/^    permissions:\r?\n((?:      [a-z-]+:\s*(?:read|write|none)\r?\n?)+)/m);
+    if (!block) return out;
+    for (const m of block[1].matchAll(/^      ([a-z-]+):\s*(read|write|none)/gm)) {
+      out.set(m[1], m[2]);
+    }
+    return out;
+  };
+  const permRank = { none: 0, read: 1, write: 2 };
+  const gateReqPerms = extractJobPerms(gateYml);
+  const checkoffReqPerms = extractJobPerms(checkoffYml);
+
+  for (const scriptFile of ['scripts/bootstrap-repo.sh', 'scripts/bootstrap-repo.ps1']) {
+    const scriptText = fs.readFileSync(path.join(REPO_ROOT, scriptFile), 'utf8');
+    for (const [reusable, required] of [
+      ['pr-ac-gate-reusable.yml', gateReqPerms],
+      ['pr-ac-checkoff-reusable.yml', checkoffReqPerms],
+    ]) {
+      const idx = scriptText.indexOf(reusable);
+      assert.ok(idx > 0, `${scriptFile} must reference ${reusable}`);
+      const snippet = scriptText.slice(Math.max(0, idx - 350), idx);
+      const callerPerms = extractJobPerms(snippet);
+      for (const [scope, level] of required.entries()) {
+        assert.ok(
+          (permRank[callerPerms.get(scope)] ?? 0) >= (permRank[level] ?? 0),
+          `${scriptFile} caller for ${reusable} must grant ${scope}: ${level}`
+        );
+      }
+    }
+  }
 });
 
 test('evaluateWithJev, evaluateWithGitHubModels, formatCheckoffWarningComment, and sanitizeCellText cover edge cases', async () => {
@@ -1121,4 +1200,809 @@ test('runGate writes accurate static step summaries for passing verdicts, enforc
     else process.env.GITHUB_STEP_SUMMARY = prevSummary;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('summarizeCiEvidence and fetchCommitCiEvidence handle passing, failing, pending, self-check exclusion, deduplication, and 403 fallback', async () => {
+  assert.equal(isSelfCheckName('PR Lifecycle & AC Gate'), true);
+  assert.equal(isSelfCheckName('PR Lifecycle & AC Gate / pr-ac-gate'), true);
+  assert.equal(isSelfCheckName('pr-ac-gate / pr-ac-gate'), true);
+  assert.equal(isSelfCheckName('Reusable PR Lifecycle & Independent AC Gate / pr-ac-gate'), true);
+  assert.equal(isSelfCheckName('pr-ac-gate integration tests'), false);
+  assert.equal(isSelfCheckName('Workflow lint (actionlint)'), false);
+  assert.equal(isSelfCheckName('Test scripts'), false);
+
+  // 1. All pass + self check excluded + duplicate paginated check-run id deduplicated + commit status merged
+  const allPass = summarizeCiEvidence(
+    [
+      { id: 20, name: 'Test scripts', check_suite: { id: 500 }, app: { id: 1 }, status: 'completed', conclusion: 'success' },
+      { id: 20, name: 'Test scripts', check_suite: { id: 500 }, app: { id: 1 }, status: 'completed', conclusion: 'success' },
+      { id: 21, name: 'Workflow lint (actionlint)', check_suite: { id: 500 }, status: 'completed', conclusion: 'success' },
+      { id: 22, name: 'Workflow security analysis (zizmor)', check_suite: { id: 500 }, status: 'completed', conclusion: 'success' },
+      { id: 23, name: 'PR Lifecycle & AC Gate / pr-ac-gate', check_suite: { id: 501 }, status: 'in_progress', conclusion: null },
+      { id: 24, name: 'optional-docs-job', check_suite: { id: 500 }, status: 'completed', conclusion: 'skipped' },
+    ],
+    {
+      state: 'success',
+      statuses: [{ context: 'ci/lint', state: 'success' }],
+    }
+  );
+  assert.equal(allPass.available, true);
+  assert.equal(allPass.incomplete, false);
+  assert.equal(allPass.total, 5);
+  assert.deepEqual(allPass.counts, { passed: 4, failed: 0, pending: 0, skipped: 1 });
+  assert.equal(allPass.allCompletedPassed, false);
+  assert.equal(
+    summarizeCiEvidence([{ id: 30, name: 'Test scripts', status: 'completed', conclusion: 'success' }]).allCompletedPassed,
+    true
+  );
+  assert.deepEqual(allPass.passed, [
+    'Test scripts',
+    'Workflow lint (actionlint)',
+    'Workflow security analysis (zizmor)',
+    'ci/lint',
+  ]);
+  assert.equal(allPass.passed.some((n) => /ac gate/i.test(n)), false);
+  assert.match(allPass.summaryText, /4 passed, 0 failed, 0 pending/);
+
+  // 1b. Same-named jobs with distinct run IDs (independent workflows OR matrix jobs in same suite) stay separate
+  const crossSuiteConflict = summarizeCiEvidence([
+    { id: 10, name: 'test', check_suite: { id: 600 }, status: 'completed', conclusion: 'failure' },
+    { id: 20, name: 'test', check_suite: { id: 600 }, status: 'completed', conclusion: 'success' },
+  ]);
+  assert.equal(crossSuiteConflict.allCompletedPassed, false);
+  assert.deepEqual(crossSuiteConflict.counts, { passed: 1, failed: 1, pending: 0, skipped: 0 });
+
+  // 1c. Combined commit status state === 'failure' with empty statuses still blocks allCompletedPassed
+  const combinedFail = summarizeCiEvidence(
+    [{ id: 1, name: 'Test scripts', status: 'completed', conclusion: 'success' }],
+    { state: 'failure', statuses: [] }
+  );
+  assert.equal(combinedFail.allCompletedPassed, false);
+  assert.equal(combinedFail.counts.failed, 1);
+
+  // 1d. selfRunId excludes custom-named AC gate job by run URL provenance WITHOUT excluding sibling test jobs in same run
+  const selfByRunId = summarizeCiEvidence(
+    [
+      { id: 1, name: 'Test scripts', details_url: 'https://github.com/org/repo/actions/runs/9088/job/1', status: 'completed', conclusion: 'success' },
+      { id: 2, name: 'policy / pr-ac-gate', details_url: 'https://github.com/org/repo/actions/runs/9088/job/2', status: 'in_progress', conclusion: null },
+    ],
+    null,
+    { selfRunId: 9088 }
+  );
+  assert.equal(selfByRunId.allCompletedPassed, true);
+  assert.equal(selfByRunId.total, 1);
+
+  const siblingFailSameRun = summarizeCiEvidence(
+    [
+      { id: 1, name: 'Test scripts', details_url: 'https://github.com/org/repo/actions/runs/9088/job/1', status: 'completed', conclusion: 'failure' },
+      { id: 2, name: 'policy / pr-ac-gate', details_url: 'https://github.com/org/repo/actions/runs/9088/job/2', status: 'in_progress', conclusion: null },
+    ],
+    null,
+    { selfRunId: 9088 }
+  );
+  assert.equal(siblingFailSameRun.allCompletedPassed, false);
+  assert.equal(siblingFailSameRun.counts.failed, 1);
+
+  // Both a foreign Actions run AND a third-party GitHub App sharing the display name are retained (not silently discarded)
+  const foreignSameName = summarizeCiEvidence(
+    [
+      { id: 1, name: 'Test scripts', details_url: 'https://github.com/org/repo/actions/runs/7777/job/1', status: 'completed', conclusion: 'success' },
+      { id: 2, name: 'PR Lifecycle & AC Gate', details_url: 'https://github.com/org/repo/actions/runs/8888/job/2', status: 'completed', conclusion: 'failure' },
+      { id: 3, name: 'pr-ac-gate', app: { slug: 'third-party-ci' }, details_url: 'https://ci.example/1', status: 'completed', conclusion: 'failure' },
+    ],
+    null,
+    { selfRunId: 9088 }
+  );
+  assert.equal(foreignSameName.allCompletedPassed, false);
+  assert.equal(foreignSameName.counts.failed, 2);
+
+  // 2. Failing check-run or commit status (even with same name as a passing check-run) -> allCompletedPassed === false
+  const withFailure = summarizeCiEvidence(
+    [
+      { id: 1, name: 'lint', status: 'completed', conclusion: 'success' },
+      { id: 2, name: 'unit-tests', status: 'completed', conclusion: 'failure' },
+    ],
+    {
+      state: 'failure',
+      statuses: [
+        { context: 'external/e2e', state: 'error' },
+        { context: 'lint', state: 'failure' },
+      ],
+    }
+  );
+  assert.equal(withFailure.allCompletedPassed, false);
+  assert.deepEqual(withFailure.counts, { passed: 1, failed: 3, pending: 0, skipped: 0 });
+  assert.deepEqual(withFailure.failed, ['unit-tests', 'external/e2e', 'lint']);
+
+  // 3. Pending check-run -> allCompletedPassed === false
+  const withPending = summarizeCiEvidence(
+    [
+      { id: 1, name: 'lint', status: 'completed', conclusion: 'success' },
+      { id: 2, name: 'unit-tests', status: 'in_progress', conclusion: null },
+    ],
+    { state: 'pending', statuses: [] }
+  );
+  assert.equal(withPending.allCompletedPassed, false);
+  assert.deepEqual(withPending.counts, { passed: 1, failed: 0, pending: 1, skipped: 0 });
+  assert.deepEqual(withPending.pending, ['unit-tests']);
+
+  // 4. Only skipped/empty checks -> allCompletedPassed === false
+  assert.equal(
+    summarizeCiEvidence([{ id: 1, name: 'docs-only', status: 'completed', conclusion: 'skipped' }], null).allCompletedPassed,
+    false
+  );
+  assert.equal(summarizeCiEvidence([], null).allCompletedPassed, false);
+
+  // 5. fetchCommitCiEvidence gracefully handles 403 on both endpoints without throwing
+  const repo = 'littledog-inds/harness-mgr';
+  const forbiddenRes = await fetchCommitCiEvidence({
+    token: 'tok',
+    repo,
+    sha: SHA_A,
+    fetchImpl: async () => new Response(JSON.stringify({ message: 'Resource not accessible by integration' }), { status: 403 }),
+  });
+  assert.equal(forbiddenRes.available, false);
+  assert.equal(forbiddenRes.allCompletedPassed, false);
+  assert.equal(forbiddenRes.total, 0);
+
+  // 6. Partial 403 (check-runs succeeds, commit status returns 403) preserves observed runs for display
+  //    but marks inventory incomplete and prohibits allCompletedPassed
+  const partialRes = await fetchCommitCiEvidence({
+    token: 'tok',
+    repo,
+    sha: SHA_A,
+    fetchImpl: async (url) => {
+      if (url.includes('/check-runs')) {
+        return jsonResponse({
+          total_count: 2,
+          check_runs: [
+            { id: 1, name: 'Test scripts', status: 'completed', conclusion: 'success' },
+            { id: 2, name: 'PR Lifecycle & AC Gate', status: 'in_progress', conclusion: null },
+          ],
+        });
+      }
+      return new Response(JSON.stringify({ message: 'Forbidden' }), { status: 403 });
+    },
+  });
+  assert.equal(partialRes.available, true);
+  assert.equal(partialRes.incomplete, true);
+  assert.equal(partialRes.allCompletedPassed, false);
+  assert.deepEqual(partialRes.passed, ['Test scripts']);
+
+  // 7. Unread pagination pages mark inventory incomplete and prohibit allCompletedPassed
+  const paginatedRes = await fetchCommitCiEvidence({
+    token: 'tok',
+    repo,
+    sha: SHA_A,
+    fetchImpl: async (url) => {
+      if (url.includes('/check-runs')) {
+        return jsonResponse(
+          { total_count: 600, check_runs: [{ id: Math.floor(Math.random() * 1e6), name: 'Test scripts', status: 'completed', conclusion: 'success' }] },
+          200,
+          { Link: `<https://api.github.com/repos/${repo}/commits/${SHA_A}/check-runs?per_page=100&page=99>; rel="next"` }
+        );
+      }
+      return jsonResponse({ state: 'pending', statuses: [] });
+    },
+  });
+  assert.equal(paginatedRes.available, true);
+  assert.equal(paginatedRes.incomplete, true);
+  assert.equal(paginatedRes.allCompletedPassed, false);
+
+  // 8. If page 1 of combined commit status reports failure and page 2 errors out, observed failure is preserved
+  let statusPage = 0;
+  const page2FailRes = await fetchCommitCiEvidence({
+    token: 'tok',
+    repo,
+    sha: SHA_A,
+    fetchImpl: async (url) => {
+      if (url.includes('/check-runs')) {
+        return jsonResponse({
+          total_count: 1,
+          check_runs: [{ id: 1, name: 'Test scripts', status: 'completed', conclusion: 'success' }],
+        });
+      }
+      statusPage += 1;
+      if (statusPage === 1) {
+        return jsonResponse(
+          { state: 'failure', statuses: [{ context: 'external/check', state: 'failure' }] },
+          200,
+          { Link: `<https://api.github.com/repos/${repo}/commits/${SHA_A}/status?per_page=100&page=2>; rel="next"` }
+        );
+      }
+      return new Response('timeout', { status: 504 });
+    },
+  });
+  assert.equal(page2FailRes.available, true);
+  assert.equal(page2FailRes.incomplete, true);
+  assert.equal(page2FailRes.counts.failed, 1);
+  assert.equal(page2FailRes.allCompletedPassed, false);
+});
+
+test('evaluateWithJev and evaluateWithGitHubModels receive bounded CI check-run evidence', async () => {
+  const ciEvidence = summarizeCiEvidence(
+    [
+      { id: 1, name: 'npm test', status: 'completed', conclusion: 'success' },
+      { id: 2, name: 'Workflow lint (actionlint)', status: 'completed', conclusion: 'success' },
+      { id: 3, name: 'Workflow security analysis (zizmor)', status: 'completed', conclusion: 'success' },
+      { id: 4, name: 'PR Lifecycle & AC Gate', status: 'in_progress', conclusion: null },
+    ],
+    { state: 'success', statuses: [{ context: 'ci/typecheck', state: 'success' }] }
+  );
+
+  let capturedJevBody = null;
+  const jevOut = await evaluateWithJev({
+    criteria: [{ issue: 10, text: 'npm run lint / typecheck / npm test pass' }],
+    prTitle: 'feat: add CI evidence',
+    diff: '+ok',
+    changedFiles: ['scripts/pr-lifecycle-ac.mjs'],
+    changedTests: ['test/pr-lifecycle-ac.test.mjs'],
+    ciEvidence,
+    apiKey: 'ts-key-123456',
+    fetchImpl: async (_url, init) => {
+      capturedJevBody = JSON.parse(init.body);
+      return jsonResponse({ answers: { ac1: { type: 'noul', noul: 0.94 } } });
+    },
+  });
+  assert.equal(jevOut.results[0].verdict, 'PASS');
+  assert.equal(capturedJevBody.state.ci_checks.available, true);
+  assert.equal(capturedJevBody.state.ci_checks.all_passed, true);
+  assert.equal(capturedJevBody.state.ci_checks.passed_count, 4);
+  assert.deepEqual(capturedJevBody.state.ci_checks.passed, [
+    'npm test',
+    'Workflow lint (actionlint)',
+    'Workflow security analysis (zizmor)',
+    'ci/typecheck',
+  ]);
+  assert.match(capturedJevBody.questions.ac1.instructions, /state\.ci_checks/);
+  assert.match(jevOut.results[0].evidence, /CI 4\/4 passed/);
+
+  let capturedModelsBody = null;
+  const modelsOut = await evaluateWithGitHubModels({
+    criteria: [{ issue: 10, text: 'actionlint / zizmor pass' }],
+    prTitle: 'feat: add CI evidence',
+    diff: '+ok',
+    changedFiles: ['.github/workflows/pr-ac-gate-reusable.yml'],
+    changedTests: [],
+    ciEvidence,
+    token: 'gh-tok-123456',
+    fetchImpl: async (_url, init) => {
+      capturedModelsBody = JSON.parse(init.body);
+      return jsonResponse({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                results: [
+                  {
+                    id: 'ac1',
+                    verdict: 'PASS',
+                    confidence: 0.95,
+                    evidence: 'actionlint and zizmor check-runs concluded with success.',
+                  },
+                ],
+              }),
+            },
+          },
+        ],
+      });
+    },
+  });
+  assert.equal(modelsOut.results[0].verdict, 'PASS');
+  assert.match(capturedModelsBody.messages[0].content, /GitHub CI check-run results/);
+  assert.match(capturedModelsBody.messages[1].content, /### GitHub CI Check Results/);
+  assert.match(capturedModelsBody.messages[1].content, /Workflow lint \(actionlint\)/);
+  assert.match(capturedModelsBody.messages[1].content, /Workflow security analysis \(zizmor\)/);
+  assert.equal(capturedModelsBody.messages[1].content.includes('PR Lifecycle & AC Gate'), false);
+
+  // Unavailable CI evidence explicitly indicates unavailability
+  let unavailableModelsBody = null;
+  await evaluateCriteria({
+    criteria: [{ issue: 10, text: 'All tests pass' }],
+    diff: '+ok',
+    ciEvidence: summarizeCiEvidence([], null, { available: false }),
+    githubToken: 'gh-tok-123456',
+    fetchImpl: async (_url, init) => {
+      unavailableModelsBody = JSON.parse(init.body);
+      return jsonResponse({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                results: [{ id: 'ac1', verdict: 'FAIL', confidence: 0.2, evidence: 'CI status unavailable' }],
+              }),
+            },
+          },
+        ],
+      });
+    },
+  });
+  assert.match(unavailableModelsBody.messages[1].content, /Unavailable \(check-run or commit status data not available/);
+
+  // Skipped checks keep all_passed false in both evaluators
+  const skippedEvidence = summarizeCiEvidence([
+    actionsJobRun(1, 'CI / lint'),
+    actionsJobRun(2, 'Integration tests', { conclusion: 'skipped' }),
+  ]);
+  assert.equal(skippedEvidence.allCompletedPassed, false);
+  let skippedJevBody = null;
+  await evaluateWithJev({
+    criteria: [{ issue: 10, text: 'All tests pass' }],
+    diff: '+ok',
+    ciEvidence: skippedEvidence,
+    apiKey: 'ts-key-123456',
+    fetchImpl: async (_url, init) => {
+      skippedJevBody = JSON.parse(init.body);
+      return jsonResponse({ answers: { ac1: { type: 'noul', noul: 0.2 } } });
+    },
+  });
+  assert.equal(skippedJevBody.state.ci_checks.all_passed, false);
+  assert.equal(skippedJevBody.state.ci_checks.skipped_count, 1);
+});
+
+test('runGate forwards CI check-run evidence to evaluator and gracefully tolerates 403 permissions', async () => {
+  const repo = 'littledog-inds/harness-mgr';
+  const pr = {
+    number: 88,
+    title: 'feat: ci evidence',
+    user: { login: 'dev1' },
+    author_association: 'MEMBER',
+    labels: [],
+    changed_files: 1,
+    base: { sha: SHA_BASE, repo: { full_name: repo } },
+    head: { sha: SHA_A, ref: 'feat/ci-evidence', repo: { full_name: repo } },
+    body: 'Closes #300',
+  };
+  const issue300 = {
+    number: 300,
+    url: `https://api.github.com/repos/${repo}/issues/300`,
+    repository_url: `https://api.github.com/repos/${repo}`,
+    labels: [{ name: 'type: feature' }, { name: 'priority: P1' }, { name: 'effort: S' }],
+    milestone: { number: 1, title: 'v2.16.0', state: 'open' },
+    body: '## Acceptance Criteria\n- [ ] unit tests pass\n',
+  };
+
+  let jevPayloadWithCi = null;
+  let postedWithCi = '';
+  const passGate = await runGate({
+    token: 'tok',
+    repo,
+    prNumber: 88,
+    runId: 9088,
+    typesafeApiKey: 'ts-key-123456',
+    enforceLifecycle: true,
+    enforceAc: true,
+    fetchImpl: async (url, init = {}) => {
+      const method = init.method || 'GET';
+      if (url.includes('typesafe.ai')) {
+        jevPayloadWithCi = JSON.parse(init.body);
+        return jsonResponse({ answers: { ac1: { type: 'noul', noul: 0.96 } } });
+      }
+      const u = new URL(url);
+      if (u.pathname === `/repos/${repo}/pulls/88`) return jsonResponse(pr);
+      if (u.pathname === `/repos/${repo}/milestones`) return jsonResponse([{ number: 1, state: 'open' }]);
+      if (u.pathname === `/repos/${repo}/issues/300`) return jsonResponse(issue300);
+      if (u.pathname === `/repos/${repo}/compare/${SHA_BASE}...${SHA_A}`) {
+        return jsonResponse({ files: [{ filename: 'test/a.test.mjs', status: 'modified', patch: '+ok' }] });
+      }
+      if (u.pathname === `/repos/${repo}/commits/${SHA_A}/check-runs`) {
+        return jsonResponse({
+          total_count: 2,
+          check_runs: [
+            actionsJobRun(1, 'Test scripts', { repo }),
+            actionsJobRun(2, 'PR Lifecycle & AC Gate', { repo, runId: 9088, status: 'in_progress', conclusion: null }),
+          ],
+        });
+      }
+      if (u.pathname === `/repos/${repo}/commits/${SHA_A}/status`) {
+        return jsonResponse({ state: 'pending', statuses: [] });
+      }
+      if (u.pathname === `/repos/${repo}/issues/88/comments` && method === 'GET') return jsonResponse([]);
+      if (u.pathname === `/repos/${repo}/issues/88/comments` && method === 'POST') {
+        postedWithCi = JSON.parse(init.body).body;
+        return jsonResponse({ id: 700 });
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    },
+  });
+  assert.equal(passGate.passed, true);
+  assert.equal(jevPayloadWithCi.state.ci_checks.available, true);
+  assert.deepEqual(jevPayloadWithCi.state.ci_checks.passed, ['Test scripts']);
+  assert.match(postedWithCi, /\*\*CI checks observed:\*\* 1 passed, 0 failed, 0 pending/);
+
+  // 403 on check-runs & status must NOT crash runGate and passes available:false into evaluator
+  let jevPayload403 = null;
+  const fallbackGate = await runGate({
+    token: 'tok',
+    repo,
+    prNumber: 88,
+    runId: 9089,
+    typesafeApiKey: 'ts-key-123456',
+    enforceLifecycle: true,
+    enforceAc: false,
+    fetchImpl: async (url, init = {}) => {
+      const method = init.method || 'GET';
+      if (url.includes('typesafe.ai')) {
+        jevPayload403 = JSON.parse(init.body);
+        return jsonResponse({ answers: { ac1: { type: 'noul', noul: 0.2 } } });
+      }
+      const u = new URL(url);
+      if (u.pathname === `/repos/${repo}/pulls/88`) return jsonResponse(pr);
+      if (u.pathname === `/repos/${repo}/milestones`) return jsonResponse([{ number: 1, state: 'open' }]);
+      if (u.pathname === `/repos/${repo}/issues/300`) return jsonResponse(issue300);
+      if (u.pathname === `/repos/${repo}/compare/${SHA_BASE}...${SHA_A}`) {
+        return jsonResponse({ files: [{ filename: 'test/a.test.mjs', status: 'modified', patch: '+ok' }] });
+      }
+      if (u.pathname === `/repos/${repo}/commits/${SHA_A}/check-runs`) {
+        return new Response(JSON.stringify({ message: 'Resource not accessible by integration' }), { status: 403 });
+      }
+      if (u.pathname === `/repos/${repo}/commits/${SHA_A}/status`) {
+        return new Response(JSON.stringify({ message: 'Resource not accessible by integration' }), { status: 403 });
+      }
+      if (u.pathname === `/repos/${repo}/issues/88/comments` && method === 'GET') return jsonResponse([]);
+      if (u.pathname === `/repos/${repo}/issues/88/comments` && method === 'POST') return jsonResponse({ id: 701 });
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    },
+  });
+  assert.equal(fallbackGate.passed, true);
+  assert.equal(fallbackGate.acPassed, false);
+  assert.equal(fallbackGate.results[0].verdict, 'FAIL');
+  assert.equal(jevPayload403.state.ci_checks.available, false);
+
+  // Bounded pending-CI poll waits for in-progress checks to finish before evaluating
+  let ciPolls = 0;
+  let polledJevPayload = null;
+  const polledGate = await runGate({
+    token: 'tok',
+    repo,
+    prNumber: 88,
+    runId: 9091,
+    typesafeApiKey: 'ts-key-123456',
+    enforceLifecycle: true,
+    enforceAc: true,
+    ciWaitMaxMs: 500,
+    ciPollIntervalMs: 5,
+    fetchImpl: async (url, init = {}) => {
+      const method = init.method || 'GET';
+      if (url.includes('typesafe.ai')) {
+        polledJevPayload = JSON.parse(init.body);
+        return jsonResponse({ answers: { ac1: { type: 'noul', noul: 0.96 } } });
+      }
+      const u = new URL(url);
+      if (u.pathname === `/repos/${repo}/pulls/88`) return jsonResponse(pr);
+      if (u.pathname === `/repos/${repo}/milestones`) return jsonResponse([{ number: 1, state: 'open' }]);
+      if (u.pathname === `/repos/${repo}/issues/300`) return jsonResponse(issue300);
+      if (u.pathname === `/repos/${repo}/compare/${SHA_BASE}...${SHA_A}`) {
+        return jsonResponse({ files: [{ filename: 'test/a.test.mjs', status: 'modified', patch: '+ok' }] });
+      }
+      if (u.pathname === `/repos/${repo}/commits/${SHA_A}/check-runs`) {
+        ciPolls += 1;
+        return jsonResponse({
+          total_count: 1,
+          check_runs: [
+            actionsJobRun(1, 'Test scripts', {
+              repo,
+              status: ciPolls === 1 ? 'in_progress' : 'completed',
+              conclusion: ciPolls === 1 ? null : 'success',
+            }),
+          ],
+        });
+      }
+      if (u.pathname === `/repos/${repo}/commits/${SHA_A}/status`) {
+        return jsonResponse({ state: 'pending', statuses: [] });
+      }
+      if (u.pathname === `/repos/${repo}/issues/88/comments` && method === 'GET') return jsonResponse([]);
+      if (u.pathname === `/repos/${repo}/issues/88/comments` && method === 'POST') return jsonResponse({ id: 703 });
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    },
+  });
+  assert.equal(ciPolls, 2); // poll 1 (in_progress), poll 2 (completed)
+  assert.equal(polledJevPayload.state.ci_checks.passed_count, 1);
+  assert.equal(polledGate.acPassed, true);
+  assert.equal(polledGate.passed, true);
+});
+
+test('runCheckoff retries concurrent edits up to 3 attempts without clobbering concurrent body edits', async () => {
+  const repo = 'littledog-inds/harness-mgr';
+  const gateBody = formatGateComment({
+    prNumber: 61,
+    headSha: SHA_A,
+    baseSha: SHA_BASE,
+    runId: 9001,
+    lifecyclePassed: true,
+    linkedIssues: [210],
+    triageChecks: [{ issueNumber: 210, ok: true, missing: [] }],
+    criteriaResults: [
+      { issue: 210, hash: computeCriterionHash(210, 'First criterion'), text: 'First criterion', verdict: 'PASS', confidence: 0.95, evidence: 'ok' },
+    ],
+    evaluator: 'jev',
+    dateStr: '2026-12-14',
+  });
+
+  const makeRetryScenario = ({ snapshots }) => {
+    let reads = 0;
+    const patchedBodies = [];
+    const postedWarnings = [];
+    const fetchImpl = async (url, init = {}) => {
+      const method = init.method || 'GET';
+      const u = new URL(url);
+      if (u.pathname === '/graphql') {
+        return jsonResponse({
+          data: {
+            node: {
+              body: gateBody,
+              createdAt: '2026-12-14T10:00:30Z',
+              author: { login: 'github-actions' },
+              lastEditedAt: null,
+              editor: null,
+            },
+          },
+        });
+      }
+      if (u.pathname === `/repos/${repo}/actions/runs/9001`) return jsonResponse(trustedRunPayload(repo, 61, SHA_A));
+      if (u.pathname === `/repos/${repo}/actions/runs/9001/attempts/1/jobs`) return jsonResponse(trustedJobsPayload());
+      if (u.pathname === `/repos/${repo}/pulls/61`) {
+        return jsonResponse({
+          number: 61,
+          merged: true,
+          base: { sha: SHA_BASE, repo: { full_name: repo } },
+          head: { sha: SHA_A, repo: { full_name: repo } },
+          body: 'Closes #210',
+        });
+      }
+      if (u.pathname === `/repos/${repo}/issues/61/comments`) {
+        return jsonResponse([{ id: 1, node_id: 'IC_61', user: { login: 'github-actions[bot]' }, body: gateBody }]);
+      }
+      if (u.pathname === `/repos/${repo}/issues/210` && method === 'GET') {
+        const snap = snapshots[Math.min(reads, snapshots.length - 1)];
+        reads += 1;
+        return jsonResponse({
+          number: 210,
+          state: 'closed',
+          url: `https://api.github.com/repos/${repo}/issues/210`,
+          repository_url: `https://api.github.com/repos/${repo}`,
+          ...snap,
+        });
+      }
+      if (u.pathname === `/repos/${repo}/issues/210` && method === 'PATCH') {
+        patchedBodies.push(JSON.parse(init.body).body);
+        return jsonResponse({ number: 210 });
+      }
+      if (u.pathname === `/repos/${repo}/issues/210/comments` && method === 'GET') return jsonResponse([]);
+      if (u.pathname === `/repos/${repo}/issues/210/comments` && method === 'POST') {
+        postedWarnings.push(JSON.parse(init.body).body);
+        return jsonResponse({ id: 99 });
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    };
+    return { fetchImpl, patchedBodies, postedWarnings, getReads: () => reads };
+  };
+
+  // Attempt 2 succeeds after 1 concurrent human edit, preserving the concurrent edit!
+  const retry2 = makeRetryScenario({
+    snapshots: [
+      {
+        updated_at: '2026-12-14T10:01:00Z',
+        body: '## Acceptance Criteria\n- [ ] First criterion\n',
+      },
+      {
+        updated_at: '2026-12-14T10:01:05Z',
+        body: '## Acceptance Criteria\n- [ ] First criterion\n\n## Notes\nHuman added note 1.\n',
+      },
+      {
+        updated_at: '2026-12-14T10:01:05Z',
+        body: '## Acceptance Criteria\n- [ ] First criterion\n\n## Notes\nHuman added note 1.\n',
+      },
+    ],
+  });
+  const res2 = await runCheckoff({
+    token: 'tok',
+    repo,
+    prNumber: 61,
+    fetchImpl: retry2.fetchImpl,
+    closeRetryDelayMs: 0,
+    concurrentEditRetryDelayMs: 0,
+  });
+  assert.equal(retry2.getReads(), 3);
+  assert.equal(retry2.patchedBodies.length, 1);
+  assert.equal(
+    retry2.patchedBodies[0],
+    '## Acceptance Criteria\n- [x] First criterion\n\n## Notes\nHuman added note 1.\n'
+  );
+  assert.equal(retry2.postedWarnings.length, 0);
+  assert.equal(res2.updatedIssues.length, 1);
+  assert.equal(res2.warnedIssues.length, 0);
+
+  // Attempt 3 succeeds after 2 consecutive concurrent edits, preserving both!
+  const retry3 = makeRetryScenario({
+    snapshots: [
+      { updated_at: '2026-12-14T10:01:00Z', body: '## Acceptance Criteria\n- [ ] First criterion\n' },
+      { updated_at: '2026-12-14T10:01:05Z', body: '## Acceptance Criteria\n- [ ] First criterion\n\n## Notes\nEdit A.\n' },
+      { updated_at: '2026-12-14T10:01:10Z', body: '## Acceptance Criteria\n- [ ] First criterion\n\n## Notes\nEdit A.\nEdit B.\n' },
+      { updated_at: '2026-12-14T10:01:10Z', body: '## Acceptance Criteria\n- [ ] First criterion\n\n## Notes\nEdit A.\nEdit B.\n' },
+    ],
+  });
+  const res3 = await runCheckoff({
+    token: 'tok',
+    repo,
+    prNumber: 61,
+    fetchImpl: retry3.fetchImpl,
+    closeRetryDelayMs: 0,
+    concurrentEditRetryDelayMs: 0,
+  });
+  assert.equal(retry3.getReads(), 4);
+  assert.equal(retry3.patchedBodies.length, 1);
+  assert.equal(
+    retry3.patchedBodies[0],
+    '## Acceptance Criteria\n- [x] First criterion\n\n## Notes\nEdit A.\nEdit B.\n'
+  );
+  assert.equal(retry3.postedWarnings.length, 0);
+  assert.equal(res3.warnedIssues.length, 0);
+
+  // If concurrent edit already checked off the criterion, skip PATCH cleanly with 0 warnings
+  const alreadyChecked = makeRetryScenario({
+    snapshots: [
+      { updated_at: '2026-12-14T10:01:00Z', body: '## Acceptance Criteria\n- [ ] First criterion\n' },
+      { updated_at: '2026-12-14T10:01:05Z', body: '## Acceptance Criteria\n- [x] First criterion\n\n## Notes\nChecked manually.\n' },
+    ],
+  });
+  const resChecked = await runCheckoff({
+    token: 'tok',
+    repo,
+    prNumber: 61,
+    fetchImpl: alreadyChecked.fetchImpl,
+    closeRetryDelayMs: 0,
+    concurrentEditRetryDelayMs: 0,
+  });
+  assert.equal(alreadyChecked.patchedBodies.length, 0);
+  assert.equal(alreadyChecked.postedWarnings.length, 0);
+  assert.equal(resChecked.warnedIssues.length, 0);
+
+  // Human unchecks an already-checked criterion during concurrent edit -> retry preserves human uncheck
+  const uncheckGateBody = formatGateComment({
+    prNumber: 62,
+    headSha: SHA_A,
+    baseSha: SHA_BASE,
+    runId: 9001,
+    lifecyclePassed: true,
+    linkedIssues: [210],
+    triageChecks: [{ issueNumber: 210, ok: true, missing: [] }],
+    criteriaResults: [
+      { issue: 210, hash: computeCriterionHash(210, 'First criterion'), text: 'First criterion', verdict: 'PASS', confidence: 0.95, evidence: 'ok' },
+      { issue: 210, hash: computeCriterionHash(210, 'Second criterion'), text: 'Second criterion', verdict: 'PASS', confidence: 0.95, evidence: 'ok' },
+    ],
+    evaluator: 'jev',
+    dateStr: '2026-12-14',
+  });
+  let uncheckReads = 0;
+  const uncheckPatched = [];
+  const uncheckSnapshots = [
+    { updated_at: '2026-12-14T10:01:00Z', body: '## Acceptance Criteria\n- [x] First criterion\n- [ ] Second criterion\n' },
+    { updated_at: '2026-12-14T10:01:05Z', body: '## Acceptance Criteria\n- [ ] First criterion\n- [ ] Second criterion\n' },
+    { updated_at: '2026-12-14T10:01:05Z', body: '## Acceptance Criteria\n- [ ] First criterion\n- [ ] Second criterion\n' },
+  ];
+  await runCheckoff({
+    token: 'tok',
+    repo,
+    prNumber: 62,
+    closeRetryDelayMs: 0,
+    concurrentEditRetryDelayMs: 0,
+    fetchImpl: async (url, init = {}) => {
+      const method = init.method || 'GET';
+      const u = new URL(url);
+      if (u.pathname === '/graphql') {
+        return jsonResponse({
+          data: {
+            node: {
+              body: uncheckGateBody,
+              createdAt: '2026-12-14T10:00:30Z',
+              author: { login: 'github-actions' },
+              lastEditedAt: null,
+              editor: null,
+            },
+          },
+        });
+      }
+      if (u.pathname === `/repos/${repo}/actions/runs/9001`) return jsonResponse(trustedRunPayload(repo, 62, SHA_A));
+      if (u.pathname === `/repos/${repo}/actions/runs/9001/attempts/1/jobs`) return jsonResponse(trustedJobsPayload());
+      if (u.pathname === `/repos/${repo}/pulls/62`) {
+        return jsonResponse({
+          number: 62,
+          merged: true,
+          base: { sha: SHA_BASE, repo: { full_name: repo } },
+          head: { sha: SHA_A, repo: { full_name: repo } },
+          body: 'Closes #210',
+        });
+      }
+      if (u.pathname === `/repos/${repo}/issues/62/comments`) {
+        return jsonResponse([{ id: 1, node_id: 'IC_62', user: { login: 'github-actions[bot]' }, body: uncheckGateBody }]);
+      }
+      if (u.pathname === `/repos/${repo}/issues/210` && method === 'GET') {
+        const snap = uncheckSnapshots[Math.min(uncheckReads++, uncheckSnapshots.length - 1)];
+        return jsonResponse({
+          number: 210,
+          state: 'closed',
+          url: `https://api.github.com/repos/${repo}/issues/210`,
+          repository_url: `https://api.github.com/repos/${repo}`,
+          ...snap,
+        });
+      }
+      if (u.pathname === `/repos/${repo}/issues/210` && method === 'PATCH') {
+        uncheckPatched.push(JSON.parse(init.body).body);
+        return jsonResponse({ number: 210 });
+      }
+      if (u.pathname === `/repos/${repo}/issues/210/comments` && method === 'GET') return jsonResponse([]);
+      if (u.pathname === `/repos/${repo}/issues/210/comments` && method === 'POST') return jsonResponse({ id: 99 });
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    },
+  });
+  assert.equal(uncheckPatched.length, 1);
+  assert.equal(uncheckPatched[0], '## Acceptance Criteria\n- [ ] First criterion\n- [x] Second criterion\n');
+
+  // Intermediate check -> subsequent human uncheck across retries also retires the target hash
+  let interReads = 0;
+  const interPatched = [];
+  const interSnapshots = [
+    { updated_at: '2026-12-14T10:01:00Z', body: '## Acceptance Criteria\n- [ ] First criterion\n- [ ] Second criterion\n' },
+    { updated_at: '2026-12-14T10:01:05Z', body: '## Acceptance Criteria\n- [x] First criterion\n- [ ] Second criterion\n' },
+    { updated_at: '2026-12-14T10:01:10Z', body: '## Acceptance Criteria\n- [ ] First criterion\n- [ ] Second criterion\n' },
+    { updated_at: '2026-12-14T10:01:10Z', body: '## Acceptance Criteria\n- [ ] First criterion\n- [ ] Second criterion\n' },
+  ];
+  await runCheckoff({
+    token: 'tok',
+    repo,
+    prNumber: 62,
+    closeRetryDelayMs: 0,
+    concurrentEditRetryDelayMs: 0,
+    fetchImpl: async (url, init = {}) => {
+      const method = init.method || 'GET';
+      const u = new URL(url);
+      if (u.pathname === '/graphql') {
+        return jsonResponse({
+          data: {
+            node: {
+              body: uncheckGateBody,
+              createdAt: '2026-12-14T10:00:30Z',
+              author: { login: 'github-actions' },
+              lastEditedAt: null,
+              editor: null,
+            },
+          },
+        });
+      }
+      if (u.pathname === `/repos/${repo}/actions/runs/9001`) return jsonResponse(trustedRunPayload(repo, 62, SHA_A));
+      if (u.pathname === `/repos/${repo}/actions/runs/9001/attempts/1/jobs`) return jsonResponse(trustedJobsPayload());
+      if (u.pathname === `/repos/${repo}/pulls/62`) {
+        return jsonResponse({
+          number: 62,
+          merged: true,
+          base: { sha: SHA_BASE, repo: { full_name: repo } },
+          head: { sha: SHA_A, repo: { full_name: repo } },
+          body: 'Closes #210',
+        });
+      }
+      if (u.pathname === `/repos/${repo}/issues/62/comments`) {
+        return jsonResponse([{ id: 1, node_id: 'IC_62', user: { login: 'github-actions[bot]' }, body: uncheckGateBody }]);
+      }
+      if (u.pathname === `/repos/${repo}/issues/210` && method === 'GET') {
+        const snap = interSnapshots[Math.min(interReads++, interSnapshots.length - 1)];
+        return jsonResponse({
+          number: 210,
+          state: 'closed',
+          url: `https://api.github.com/repos/${repo}/issues/210`,
+          repository_url: `https://api.github.com/repos/${repo}`,
+          ...snap,
+        });
+      }
+      if (u.pathname === `/repos/${repo}/issues/210` && method === 'PATCH') {
+        interPatched.push(JSON.parse(init.body).body);
+        return jsonResponse({ number: 210 });
+      }
+      if (u.pathname === `/repos/${repo}/issues/210/comments` && method === 'GET') return jsonResponse([]);
+      if (u.pathname === `/repos/${repo}/issues/210/comments` && method === 'POST') return jsonResponse({ id: 100 });
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    },
+  });
+  assert.equal(interPatched.length, 1);
+  assert.equal(interPatched[0], '## Acceptance Criteria\n- [ ] First criterion\n- [x] Second criterion\n');
 });
