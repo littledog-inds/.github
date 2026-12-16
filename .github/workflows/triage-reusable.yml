@@ -98,6 +98,15 @@ jobs:
           needs_change() {
             local labels="$1"
             local has_milestone="$2"
+            # Exempt automated bot-generated milestone rebalance proposals from triage: needed
+            if printf '%s\n' "$labels" | grep -Fxq -- 'chore: milestone-rebalance'; then
+              if printf '%s\n' "$labels" | grep -Fxq -- 'triage: needed'; then
+                printf 'remove'
+                return 0
+              fi
+              printf 'none'
+              return 0
+            fi
             local missing_ms=0
             if [ "$REQUIRE_MILESTONE" -eq 1 ] && [ "$has_milestone" != "true" ]; then
               missing_ms=1

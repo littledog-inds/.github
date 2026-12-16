@@ -11,15 +11,20 @@ on:
         description: Immutable 40-char commit SHA of littledog-inds/.github to check out scripts/pr-lifecycle-ac.mjs from
         required: true
         type: string
+    secrets:
+      typesafe_api_key:
+        description: Optional TypeSafe Jev API key for post-merge AC re-evaluation when PR-time CI was pending
+        required: false
 
 permissions: {}
 
 jobs:
   pr-ac-checkoff:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 5
     permissions:
       actions: read
+      checks: read
       issues: write
       pull-requests: read
     concurrency:
@@ -63,6 +68,7 @@ jobs:
         env:
           MODE: checkoff
           GITHUB_TOKEN: ${{ github.token }}
+          TYPESAFE_API_KEY: ${{ secrets.typesafe_api_key }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ inputs.pr_number }}
         run: node "${GITHUB_WORKSPACE}/.ac-checkoff-kit/scripts/pr-lifecycle-ac.mjs"

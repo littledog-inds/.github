@@ -64,8 +64,8 @@ export const AC_GATE_DATA_PREFIX = '<!-- hm-ac-gate-data:';
 export const AC_GATE_DATA_SUFFIX = ' -->';
 export const AC_CHECKOFF_WARNING_MARKER = '<!-- hm-ac-checkoff-warning -->';
 
-const MAX_DIFF_BYTES = 40 * 1024;
-const MAX_JEV_REQUEST_BYTES = 96 * 1024;
+const MAX_DIFF_BYTES = 64 * 1024;
+const MAX_JEV_REQUEST_BYTES = 128 * 1024;
 const MAX_JEV_RESPONSE_BYTES = 64 * 1024;
 const MAX_CRITERIA_PER_PR = 25;
 const MAX_CRITERION_CHARS = 1000;
@@ -609,15 +609,28 @@ export function redactForInference(text, extraTokens = []) {
   return out;
 }
 
+const DOC_OR_GENERATED_DIFF_RE =
+  /(?:^|\/)(?:man\/|docs\/|types\/|CHANGELOG\.md$|README\.md$|CONTRIBUTING\.md$|SECURITY\.md$|ROADMAP\.md$)|\.md$|\.d\.ts$|\.1$/i;
+const CI_CRITERION_RE =
+  /\b(?:npm\s+(?:run\s+)?(?:test|lint|typecheck|man:check|api:check|trust:check|release:check)|node\s+--test|actionlint|zizmor|ci\s+gate|ci\s+checks?|all\s+tests?\s+pass|tests?\s+pass|build\s+pass(?:es|ing)?|passes?\s+cleanly)\b/i;
+
+export function isCiVerificationCriterion(text) {
+  return CI_CRITERION_RE.test(String(text || ''));
+}
+
 /**
  * Build a bounded, path- and secret-redacted PR diff summary (including redacted filenames).
+ * Prioritizes implementation and test files ahead of docs/generated/lockfiles and uses
+ * fair per-file allocation when total diff size exceeds `maxBytes` so late-alphabet files
+ * (such as `src/tui/*` and `test/*`) are never dropped by a single large earlier file.
  */
 export function buildBoundedPrDiff(files = [], { maxBytes = MAX_DIFF_BYTES, extraTokens = [] } = {}) {
   const list = Array.isArray(files) ? files : [];
   const changedFiles = [];
   const changedTests = [];
 
-  const prioritized = [];
+  const codeAndTests = [];
+  const docsAndGen = [];
   const deferred = [];
   for (const file of list) {
     const rawFilename = String(file?.filename || '').trim();
@@ -625,16 +638,14 @@ export function buildBoundedPrDiff(files = [], { maxBytes = MAX_DIFF_BYTES, extr
     const safeFilename = redactForInference(rawFilename, extraTokens);
     changedFiles.push(safeFilename);
     if (isTestFile(rawFilename)) changedTests.push(safeFilename);
-    if (LOW_PRIORITY_DIFF_RE.test(rawFilename)) deferred.push({ ...file, _safeFilename: safeFilename });
-    else prioritized.push({ ...file, _safeFilename: safeFilename });
+    const enriched = { ...file, _safeFilename: safeFilename };
+    if (LOW_PRIORITY_DIFF_RE.test(rawFilename)) deferred.push(enriched);
+    else if (DOC_OR_GENERATED_DIFF_RE.test(rawFilename) && !isTestFile(rawFilename)) docsAndGen.push(enriched);
+    else codeAndTests.push(enriched);
   }
 
-  const ordered = [...prioritized, ...deferred];
-  const chunks = [];
-  let bytesUsed = 0;
-  let truncated = false;
-
-  for (const file of ordered) {
+  const ordered = [...codeAndTests, ...docsAndGen, ...deferred];
+  const entries = ordered.map((file) => {
     const filename = file._safeFilename;
     const status = String(file.status || 'modified');
     const additions = Number(file.additions || 0);
@@ -642,20 +653,67 @@ export function buildBoundedPrDiff(files = [], { maxBytes = MAX_DIFF_BYTES, extr
     const header = `--- a/${filename}\n+++ b/${filename} (${status}, +${additions}/-${deletions})\n`;
     const patch = typeof file.patch === 'string' && file.patch.trim() ? `${file.patch}\n` : '[patch omitted or binary]\n';
     const section = redactForInference(`${header}${patch}`, extraTokens);
-    const sectionBytes = Buffer.byteLength(section, 'utf8');
+    return {
+      filename,
+      status,
+      additions,
+      deletions,
+      section,
+      bytes: Buffer.byteLength(section, 'utf8'),
+    };
+  });
 
-    if (bytesUsed + sectionBytes <= maxBytes) {
-      chunks.push(section);
-      bytesUsed += sectionBytes;
-    } else {
-      const remaining = maxBytes - bytesUsed;
-      if (remaining > 256) {
-        const sliced = Buffer.from(section, 'utf8').subarray(0, remaining - 32).toString('utf8');
-        chunks.push(`${sliced}\n... [diff truncated]\n`);
-        bytesUsed = maxBytes;
-      }
+  const totalRawBytes = entries.reduce((sum, e) => sum + e.bytes + 1, 0);
+  const needsCompaction = totalRawBytes > maxBytes;
+  const chunks = [];
+  let bytesUsed = 0;
+  let truncated = false;
+
+  if (needsCompaction && entries.length > 0) {
+    const manifestLines = [
+      `Changed files inventory (${entries.length} files, compacted to fit budget):`,
+      ...entries.slice(0, 80).map((e) => `- ${e.filename} (${e.status}, +${e.additions}/-${e.deletions})`),
+    ];
+    if (entries.length > 80) manifestLines.push(`- ... (+${entries.length - 80} more files)`);
+    const manifest = `${manifestLines.join('\n')}\n`;
+    const manifestBytes = Buffer.byteLength(manifest, 'utf8');
+    if (manifestBytes < Math.floor(maxBytes * 0.35)) {
+      chunks.push(manifest);
+      bytesUsed += manifestBytes;
+    }
+  }
+
+  for (let idx = 0; idx < entries.length; idx++) {
+    const entry = entries[idx];
+    const remainingBudget = maxBytes - bytesUsed;
+    if (remainingBudget <= 256) {
       truncated = true;
       break;
+    }
+
+    const remainingFiles = Math.max(1, entries.length - idx);
+    const fairCap = needsCompaction
+      ? Math.max(1536, Math.floor(remainingBudget / remainingFiles))
+      : remainingBudget;
+    const allowedBytes = Math.min(remainingBudget, fairCap);
+
+    if (entry.bytes <= allowedBytes) {
+      chunks.push(entry.section);
+      bytesUsed += entry.bytes;
+    } else {
+      const sliceLen = Math.max(0, Math.min(allowedBytes, remainingBudget) - 32);
+      if (sliceLen < 64) {
+        truncated = true;
+        break;
+      }
+      const sliced = Buffer.from(entry.section, 'utf8')
+        .subarray(0, sliceLen)
+        .toString('utf8')
+        .replace(/\uFFFD+$/, '');
+      const truncatedChunk = `${sliced}\n... [diff truncated]\n`;
+      chunks.push(truncatedChunk);
+      bytesUsed += Buffer.byteLength(truncatedChunk, 'utf8');
+      truncated = true;
     }
   }
 
@@ -1131,11 +1189,13 @@ export async function evaluateWithJev({
   for (let i = 0; i < evaluatable.length; i++) {
     const id = `ac${i + 1}`;
     criteriaState[id] = redactForInference(evaluatable[i].text, [apiKey]);
+    const needsCi = isCiVerificationCriterion(evaluatable[i].text);
+    const instructions = !needsCi
+      ? `Does the pull request diff in state.diff and changed files in state.changed_files satisfy acceptance criterion state.criteria.${id}? Evaluate strictly on code, docs, and tests in the diff; do not penalize this criterion for in-progress CI checks.`
+      : `Does the pull request diff in state.diff together with completed passing CI checks in state.ci_checks satisfy acceptance criterion state.criteria.${id}? For test/lint/CI-pass criteria, require relevant passing checks in state.ci_checks.passed with no failing, pending, or unavailable checks, and if state.diff modifies .github/workflows/* verify the workflow still actually runs the claimed suite; never use CI checks alone to pass functional or documentation criteria.`;
     questions[id] = {
       type: 'noul',
-      instructions:
-        `Does the pull request diff in state.diff (together with completed passing CI checks in state.ci_checks for test/lint/build/CI criteria) satisfy acceptance criterion state.criteria.${id}? ` +
-        'For test/lint/CI-pass criteria, require relevant passing checks in state.ci_checks.passed with no failing, pending, or unavailable checks, and if state.diff modifies .github/workflows/* verify the workflow still actually runs the claimed suite; never use CI checks alone to pass functional or documentation criteria.',
+      instructions,
     };
   }
 
@@ -2390,8 +2450,13 @@ export async function runCheckoff({
   token,
   repo,
   prNumber,
+  typesafeApiKey = '',
+  jevModel = DEFAULT_JEV_MODEL,
+  passThreshold = DEFAULT_JEV_PASS_THRESHOLD,
+  allowPostMergeReeval = true,
   apiBase = GITHUB_API_BASE,
   fetchImpl = fetch,
+  jevEndpoint = JEV_API_ENDPOINT,
   closeRetryDelayMs = 2000,
   concurrentEditMaxAttempts = DEFAULT_CONCURRENT_EDIT_MAX_ATTEMPTS,
   concurrentEditRetryDelayMs = DEFAULT_CONCURRENT_EDIT_RETRY_DELAY_MS,
@@ -2462,6 +2527,91 @@ export async function runCheckoff({
     Math.min(5, Math.floor(Number(concurrentEditMaxAttempts) || DEFAULT_CONCURRENT_EDIT_MAX_ATTEMPTS))
   );
 
+  // If the stored PR-time gate verdict is missing or had non-PASS criteria (for example because
+  // pr-ac-gate ran at T+90s while CI checks were still pending), re-evaluate once post-merge
+  // via Jev (when TYPESAFE_API_KEY is supplied) using `/pulls/{pr}/files` (pull-requests: read only)
+  // and completed CI check-runs (`checks: read`) — never requesting `contents` or `models` scopes.
+  const hasUnpassedInVerdict =
+    !verdict ||
+    !Array.isArray(verdict.criteria) ||
+    verdict.criteria.length === 0 ||
+    verdict.criteria.some((row) => row?.verdict !== 'PASS');
+  let reevalCriteriaByHash = null;
+  if (allowPostMergeReeval && hasUnpassedInVerdict && headSha && typesafeApiKey) {
+    try {
+      const closedIssuesForReeval = [];
+      for (const issueNum of linkedIssueNumbers) {
+        try {
+          const iss = await ghFetch(token, `/repos/${repo}/issues/${issueNum}`, {}, apiBase, fetchImpl);
+          if (!isMatchingRepoIssue(iss, repo, issueNum) || iss.pull_request) continue;
+          const items = extractAcceptanceCriteria(iss.body);
+          for (const item of items) {
+            closedIssuesForReeval.push({ issue: issueNum, text: item.text });
+          }
+        } catch {
+          // Best-effort; individual issue fetch below handles authoritative state.
+        }
+      }
+      if (closedIssuesForReeval.length > 0) {
+        const { items: prFiles } = await ghFetchPaginated(
+          token,
+          `/repos/${repo}/pulls/${prNumber}/files?per_page=100`,
+          { apiBase, fetchImpl, maxPages: 10 }
+        );
+        const { diff, changedFiles, changedTests } = buildBoundedPrDiff(prFiles, {
+          maxBytes: MAX_DIFF_BYTES,
+          extraTokens: [token, typesafeApiKey].filter(Boolean),
+        });
+        const postMergeCi = await fetchCommitCiEvidence({
+          token,
+          repo,
+          sha: headSha,
+          apiBase,
+          fetchImpl,
+          extraTokens: [token, typesafeApiKey].filter(Boolean),
+        });
+        const reeval = await evaluateWithJev({
+          criteria: closedIssuesForReeval,
+          prTitle: pr.title || '',
+          diff,
+          changedFiles,
+          changedTests,
+          ciEvidence: postMergeCi,
+          apiKey: typesafeApiKey,
+          model: jevModel,
+          passThreshold,
+          fetchImpl,
+          endpoint: jevEndpoint,
+        });
+        if (reeval && Array.isArray(reeval.results) && reeval.results.length > 0) {
+          const ciSettledPassed = Boolean(
+            postMergeCi?.available &&
+              !postMergeCi.incomplete &&
+              (postMergeCi.counts?.failed || 0) === 0 &&
+              (postMergeCi.counts?.pending || 0) === 0
+          );
+          reevalCriteriaByHash = new Map();
+          for (const row of reeval.results) {
+            const key = `${row.issue}:${row.hash}`;
+            const verdictToRecord =
+              row.verdict === 'PASS' && isCiVerificationCriterion(row.text) && !ciSettledPassed
+                ? 'UNVERIFIED'
+                : row.verdict;
+            if (verdictToRecord === 'PASS') reevalCriteriaByHash.set(key, 'PASS');
+            else if (!reevalCriteriaByHash.has(key)) reevalCriteriaByHash.set(key, verdictToRecord);
+          }
+          console.log(
+            `[pr-lifecycle-ac] Post-merge Jev re-evaluation for PR #${prNumber} (${headSha.slice(0, 7)}, ciSettled=${ciSettledPassed}): ${[...reevalCriteriaByHash.values()].filter((v) => v === 'PASS').length}/${reeval.results.length} PASS.`
+          );
+        }
+      }
+    } catch (err) {
+      console.log(
+        `[pr-lifecycle-ac] Post-merge re-evaluation unavailable for PR #${prNumber} (${err?.message || 'error'}); falling back to stored gate verdict.`
+      );
+    }
+  }
+
   for (const issueNumber of linkedIssueNumbers) {
     let issue;
     try {
@@ -2500,6 +2650,18 @@ export async function runCheckoff({
           verdictByHash.delete(row.hash);
         } else if (!conflictingHashes.has(row.hash)) {
           verdictByHash.set(row.hash, row.verdict);
+        }
+      }
+    }
+    if (reevalCriteriaByHash) {
+      for (const item of criteria) {
+        const h = computeCriterionHash(issueNumber, item.text);
+        if (conflictingHashes.has(h)) continue;
+        const freshVerdict = reevalCriteriaByHash.get(`${issueNumber}:${h}`);
+        if (freshVerdict === 'PASS') {
+          verdictByHash.set(h, 'PASS');
+        } else if (freshVerdict && !verdictByHash.has(h)) {
+          verdictByHash.set(h, freshVerdict);
         }
       }
     }
@@ -2614,7 +2776,7 @@ export async function runCheckoff({
       const warningBody = formatCheckoffWarningComment({
         prNumber,
         headSha,
-        missingGateVerdict: !verdict,
+        missingGateVerdict: !verdict && !reevalCriteriaByHash,
         concurrentEditDetected,
         unverifiedCriteria,
       }).replace(AC_CHECKOFF_WARNING_MARKER, warningMarkerForPr);
@@ -2654,10 +2816,11 @@ export async function runCheckoff({
     }
   }
 
+  const hasVerifiedVerdict = Boolean(verdict || reevalCriteriaByHash);
   console.log(
-    `[pr-lifecycle-ac] Checkoff for PR #${prNumber} (${headSha.slice(0, 7)}): gateVerdict=${Boolean(verdict)}, updated=${updatedIssues.length}, warned=${warnedIssues.length}.`
+    `[pr-lifecycle-ac] Checkoff for PR #${prNumber} (${headSha.slice(0, 7)}): gateVerdict=${Boolean(verdict)}, postMergeReeval=${Boolean(reevalCriteriaByHash)}, updated=${updatedIssues.length}, warned=${warnedIssues.length}.`
   );
-  return { skipped: false, hasGateVerdict: Boolean(verdict), updatedIssues, warnedIssues };
+  return { skipped: false, hasGateVerdict: hasVerifiedVerdict, postMergeReeval: Boolean(reevalCriteriaByHash), updatedIssues, warnedIssues };
 }
 
 export async function runCli() {
@@ -2685,6 +2848,9 @@ export async function runCli() {
       token,
       repo,
       prNumber,
+      typesafeApiKey: String(process.env.TYPESAFE_API_KEY || '').trim(),
+      jevModel: String(process.env.JEV_MODEL || DEFAULT_JEV_MODEL).trim() || DEFAULT_JEV_MODEL,
+      passThreshold: parseJevPassThreshold(process.env.JEV_PASS_THRESHOLD),
       apiBase,
     });
     return;

@@ -19,6 +19,7 @@ import {
   applyVerifiedCheckoffs,
   redactForInference,
   buildBoundedPrDiff,
+  isCiVerificationCriterion,
   isSelfCheckName,
   summarizeCiEvidence,
   fetchCommitCiEvidence,
@@ -2005,4 +2006,161 @@ test('runCheckoff retries concurrent edits up to 3 attempts without clobbering c
   });
   assert.equal(interPatched.length, 1);
   assert.equal(interPatched[0], '## Acceptance Criteria\n- [ ] First criterion\n- [x] Second criterion\n');
+});
+
+test('buildBoundedPrDiff prioritizes code/tests over large docs and preserves late-alphabet files via fair compaction', () => {
+  const bigDocPatch = `+${'doc line '.repeat(4000)}\n`;
+  const tuiPatch = '+export function renderTimeMachine() { return "ok"; }\n';
+  const testPatch = '+test("time machine", () => assert.ok(true));\n';
+  const built = buildBoundedPrDiff(
+    [
+      { filename: 'docs/trust-index.md', status: 'modified', additions: 500, deletions: 0, patch: bigDocPatch },
+      { filename: 'man/hm.1', status: 'modified', additions: 500, deletions: 0, patch: bigDocPatch },
+      { filename: 'src/tui/backup-explorer.js', status: 'added', additions: 1, deletions: 0, patch: tuiPatch },
+      { filename: 'test/backup-time-machine.test.js', status: 'added', additions: 1, deletions: 0, patch: testPatch },
+    ],
+    { maxBytes: 8192 }
+  );
+  assert.equal(built.truncated, true);
+  assert.match(built.diff, /src\/tui\/backup-explorer\.js/);
+  assert.match(built.diff, /renderTimeMachine/);
+  assert.match(built.diff, /test\/backup-time-machine\.test\.js/);
+});
+
+test('evaluateWithJev isolates functional criteria from pending CI and runCheckoff re-evaluates stale pending verdicts post-merge', async () => {
+  assert.equal(isCiVerificationCriterion('msg and title never appear in output.'), false);
+  assert.equal(isCiVerificationCriterion('npm run lint, npm run typecheck, and npm test pass cleanly.'), true);
+
+  let capturedJev = null;
+  await evaluateWithJev({
+    criteria: [
+      { issue: 1078, text: 'msg and title never appear in output.' },
+      { issue: 1078, text: 'npm run lint and npm test pass cleanly.' },
+    ],
+    prTitle: 'feat(mux): agent state',
+    diff: '+const safe = true;',
+    changedFiles: ['src/mux/rex.js', 'test/mux.test.js'],
+    changedTests: ['test/mux.test.js'],
+    ciEvidence: {
+      available: true,
+      incomplete: false,
+      total: 20,
+      counts: { passed: 10, failed: 0, pending: 10, skipped: 0 },
+      passed: ['Static analysis'],
+      failed: [],
+      pending: ['windows-latest / Node 26'],
+      skipped: [],
+      allCompletedPassed: false,
+      summaryText: 'CI checks (20 total: 10 passed, 0 failed, 10 pending)',
+    },
+    apiKey: 'ts-key-123456',
+    fetchImpl: async (_url, init) => {
+      capturedJev = JSON.parse(init.body);
+      return jsonResponse({
+        answers: {
+          ac1: { type: 'noul', noul: 0.92 },
+          ac2: { type: 'noul', noul: 0.85 },
+        },
+      });
+    },
+  });
+  assert.match(capturedJev.questions.ac1.instructions, /do not penalize this criterion for in-progress CI checks/i);
+  assert.match(capturedJev.questions.ac2.instructions, /no failing, pending, or unavailable checks/i);
+
+  // Post-merge checkoff re-evaluates when stored PR-time gate verdict had FAIL due to pending CI
+  const repo = 'littledog-inds/demo';
+  const staleFailHash = computeCriterionHash(500, 'Implement feature X cleanly');
+  const staleGateBody = [
+    AC_GATE_MARKER,
+    'stale pending gate',
+    `<!-- hm-ac-gate-data:${JSON.stringify({
+      v: 1,
+      headSha: SHA_A,
+      baseSha: SHA_BASE,
+      prNumber: 95,
+      runId: 9095,
+      runAttempt: 1,
+      lifecyclePassed: true,
+      evaluator: 'jev',
+      overflowCount: 0,
+      criteria: [{ issue: 500, hash: staleFailHash, verdict: 'FAIL', confidence: 0.12 }],
+    })} -->`,
+  ].join('\n');
+
+  const patchedBodies = [];
+  let reevalCalled = false;
+  const res = await runCheckoff({
+    token: 'tok',
+    repo,
+    prNumber: 95,
+    typesafeApiKey: 'ts-key-123456',
+    closeRetryDelayMs: 0,
+    fetchImpl: async (url, init = {}) => {
+      const method = init.method || 'GET';
+      if (url.includes('typesafe.ai')) {
+        reevalCalled = true;
+        return jsonResponse({ answers: { ac1: { type: 'noul', noul: 0.94 } } });
+      }
+      const u = new URL(url);
+      if (u.pathname === '/graphql') {
+        return jsonResponse({
+          data: {
+            node: {
+              body: staleGateBody,
+              createdAt: '2026-12-16T10:00:30Z',
+              author: { login: 'github-actions' },
+              lastEditedAt: null,
+              editor: null,
+            },
+          },
+        });
+      }
+      if (u.pathname === `/repos/${repo}/actions/runs/9095`) return jsonResponse(trustedRunPayload(repo, 95, SHA_A));
+      if (u.pathname === `/repos/${repo}/actions/runs/9095/attempts/1/jobs`) return jsonResponse(trustedJobsPayload());
+      if (u.pathname === `/repos/${repo}/pulls/95`) {
+        return jsonResponse({
+          number: 95,
+          title: 'feat: feature X',
+          merged: true,
+          base: { sha: SHA_BASE, repo: { full_name: repo } },
+          head: { sha: SHA_A, repo: { full_name: repo } },
+          body: 'Closes #500',
+        });
+      }
+      if (u.pathname === `/repos/${repo}/issues/95/comments`) {
+        return jsonResponse([{ id: 1, node_id: 'IC_95', user: { login: 'github-actions[bot]' }, body: staleGateBody }]);
+      }
+      if (u.pathname === `/repos/${repo}/pulls/95/files`) {
+        return jsonResponse([{ filename: 'src/x.js', status: 'added', additions: 10, deletions: 0, patch: '+export const x = 1;' }]);
+      }
+      if (u.pathname === `/repos/${repo}/commits/${SHA_A}/check-runs`) {
+        return jsonResponse({ total_count: 1, check_runs: [actionsJobRun(1, 'CI Gate', { repo })] });
+      }
+      if (u.pathname === `/repos/${repo}/commits/${SHA_A}/status`) {
+        return jsonResponse({ state: 'success', statuses: [] });
+      }
+      if (u.pathname === `/repos/${repo}/issues/500` && method === 'GET') {
+        return jsonResponse({
+          number: 500,
+          state: 'closed',
+          updated_at: '2026-12-16T10:01:00Z',
+          url: `https://api.github.com/repos/${repo}/issues/500`,
+          repository_url: `https://api.github.com/repos/${repo}`,
+          body: '## Acceptance Criteria\n- [ ] Implement feature X cleanly\n',
+        });
+      }
+      if (u.pathname === `/repos/${repo}/issues/500` && method === 'PATCH') {
+        patchedBodies.push(JSON.parse(init.body).body);
+        return jsonResponse({ number: 500 });
+      }
+      if (u.pathname === `/repos/${repo}/issues/500/comments` && method === 'GET') return jsonResponse([]);
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    },
+  });
+
+  assert.equal(reevalCalled, true);
+  assert.equal(res.postMergeReeval, true);
+  assert.equal(res.updatedIssues.length, 1);
+  assert.equal(res.warnedIssues.length, 0);
+  assert.equal(patchedBodies[0], '## Acceptance Criteria\n- [x] Implement feature X cleanly\n');
 });
