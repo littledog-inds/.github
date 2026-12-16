@@ -26,7 +26,7 @@ on:
         description: Comma-separated GitHub logins assigned when opening the tracking issue (empty for none)
         required: false
         type: string
-        default: 'ookla-ariel-ride'
+        default: 'ariel-ookla-ride'
     secrets:
       SECURITY_ALERTS_TOKEN:
         description: 'Optional fine-grained PAT with "Secret scanning alerts: read" (GITHUB_TOKEN cannot read secret scanning alerts)'

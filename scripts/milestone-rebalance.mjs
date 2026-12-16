@@ -2395,7 +2395,7 @@ function createGitHubClient({ apiUrl, graphqlUrl, token, fetchImpl }) {
   return { request, send, list, cleanApi, cleanGraphql };
 }
 
-function parseTrustedLogins(raw = 'ookla-ariel-ride') {
+function parseTrustedLogins(raw = 'ariel-ookla-ride') {
   const out = new Set();
   for (const entry of String(raw || '').split(',')) {
     const login = entry.trim().toLowerCase();
@@ -2989,7 +2989,7 @@ export async function runRebalance(opts = {}) {
   let verifiedPlanDigest = null;
   let verifiedProposalBody = null;
   if (mode === 'apply-comment') {
-    const trustedLogins = parseTrustedLogins(opts.trustedLogins ?? env.TRUSTED_LOGINS ?? 'ookla-ariel-ride');
+    const trustedLogins = parseTrustedLogins(opts.trustedLogins ?? env.TRUSTED_LOGINS ?? 'ariel-ookla-ride');
     const auth = await verifyApplyCommentAuthorization(gh, repo, opts.issueNumber, opts.commentId, trustedLogins);
     if (!auth.authorized) {
       log(`[milestone-rebalance] Refusing /apply-milestones: ${auth.reason}`);

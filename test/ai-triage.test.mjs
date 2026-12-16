@@ -53,34 +53,34 @@ test('validateModelId accepts publisher/model IDs and rejects malformed or trave
 });
 
 test('isAuthorizedTrigger gates opened mode to OWNER/trusted MEMBER and requires open non-PR issue in all modes', () => {
-  const openOwner = { state: 'open', author_association: 'OWNER', user: { login: 'ookla-ariel-ride' } };
-  const openTrustedMember = { state: 'open', author_association: 'MEMBER', user: { login: 'ookla-ariel-ride' } };
-  const openTrustedCollab = { state: 'open', author_association: 'COLLABORATOR', user: { login: 'ookla-ariel-ride' } };
+  const openOwner = { state: 'open', author_association: 'OWNER', user: { login: 'ariel-ookla-ride' } };
+  const openTrustedMember = { state: 'open', author_association: 'MEMBER', user: { login: 'ariel-ookla-ride' } };
+  const openTrustedCollab = { state: 'open', author_association: 'COLLABORATOR', user: { login: 'ariel-ookla-ride' } };
   const openUntrustedCollab = { state: 'open', author_association: 'COLLABORATOR', user: { login: 'other-collab' } };
   const openUntrustedMember = { state: 'open', author_association: 'MEMBER', user: { login: 'other-member' } };
   const openContributor = { state: 'open', author_association: 'NONE', user: { login: 'external' } };
-  const closedOwner = { state: 'closed', author_association: 'OWNER', user: { login: 'ookla-ariel-ride' } };
-  const prOwner = { state: 'open', pull_request: {}, author_association: 'OWNER', user: { login: 'ookla-ariel-ride' } };
+  const closedOwner = { state: 'closed', author_association: 'OWNER', user: { login: 'ariel-ookla-ride' } };
+  const prOwner = { state: 'open', pull_request: {}, author_association: 'OWNER', user: { login: 'ariel-ookla-ride' } };
 
   assert.equal(isAuthorizedTrigger({ issue: openOwner, triggerMode: 'opened', trustedLogins: '' }), true);
   assert.equal(
-    isAuthorizedTrigger({ issue: openTrustedCollab, triggerMode: 'opened', trustedLogins: 'ookla-ariel-ride' }),
+    isAuthorizedTrigger({ issue: openTrustedCollab, triggerMode: 'opened', trustedLogins: 'ariel-ookla-ride' }),
     true
   );
   assert.equal(
-    isAuthorizedTrigger({ issue: openUntrustedCollab, triggerMode: 'opened', trustedLogins: 'ookla-ariel-ride' }),
+    isAuthorizedTrigger({ issue: openUntrustedCollab, triggerMode: 'opened', trustedLogins: 'ariel-ookla-ride' }),
     false
   );
   assert.equal(
-    isAuthorizedTrigger({ issue: openTrustedMember, triggerMode: 'opened', trustedLogins: 'ookla-ariel-ride' }),
+    isAuthorizedTrigger({ issue: openTrustedMember, triggerMode: 'opened', trustedLogins: 'ariel-ookla-ride' }),
     true
   );
   assert.equal(
-    isAuthorizedTrigger({ issue: openUntrustedMember, triggerMode: 'opened', trustedLogins: 'ookla-ariel-ride' }),
+    isAuthorizedTrigger({ issue: openUntrustedMember, triggerMode: 'opened', trustedLogins: 'ariel-ookla-ride' }),
     false
   );
   assert.equal(
-    isAuthorizedTrigger({ issue: openContributor, triggerMode: 'opened', trustedLogins: 'ookla-ariel-ride' }),
+    isAuthorizedTrigger({ issue: openContributor, triggerMode: 'opened', trustedLogins: 'ariel-ookla-ride' }),
     false
   );
   assert.equal(isAuthorizedTrigger({ issue: closedOwner, triggerMode: 'opened' }), false);
@@ -92,11 +92,11 @@ test('isAuthorizedTrigger gates opened mode to OWNER/trusted MEMBER and requires
     isAuthorizedTrigger({
       issue: { ...openContributor, url: 'https://api.github.com/repos/o/r/issues/1' },
       triggerMode: 'command',
-      trustedLogins: 'ookla-ariel-ride',
+      trustedLogins: 'ariel-ookla-ride',
       triggerComment: {
         issue_url: 'https://api.github.com/repos/o/r/issues/1',
         author_association: 'OWNER',
-        user: { login: 'ookla-ariel-ride' },
+        user: { login: 'ariel-ookla-ride' },
       },
     }),
     true
@@ -105,7 +105,7 @@ test('isAuthorizedTrigger gates opened mode to OWNER/trusted MEMBER and requires
     isAuthorizedTrigger({
       issue: { ...openContributor, url: 'https://api.github.com/repos/o/r/issues/1' },
       triggerMode: 'command',
-      trustedLogins: 'ookla-ariel-ride',
+      trustedLogins: 'ariel-ookla-ride',
       triggerComment: {
         issue_url: 'https://api.github.com/repos/o/r/issues/1',
         author_association: 'NONE',
@@ -118,11 +118,11 @@ test('isAuthorizedTrigger gates opened mode to OWNER/trusted MEMBER and requires
     isAuthorizedTrigger({
       issue: { ...openContributor, url: 'https://api.github.com/repos/o/r/issues/1' },
       triggerMode: 'command',
-      trustedLogins: 'ookla-ariel-ride',
+      trustedLogins: 'ariel-ookla-ride',
       triggerComment: {
         issue_url: 'https://api.github.com/repos/o/r/issues/999',
         author_association: 'OWNER',
-        user: { login: 'ookla-ariel-ride' },
+        user: { login: 'ariel-ookla-ride' },
       },
     }),
     false
@@ -451,7 +451,7 @@ test('isFuzzMonkeyIssue matches only github-actions[bot] chaos issues and reject
   );
 
   // Spoofing attempts from humans or other bots MUST be rejected
-  for (const login of ['ookla-ariel-ride', 'attacker', 'dependabot[bot]', 'github-actions[bot]-spoof', '']) {
+  for (const login of ['ariel-ookla-ride', 'attacker', 'dependabot[bot]', 'github-actions[bot]-spoof', '']) {
     assert.equal(
       isFuzzMonkeyIssue({
         user: { login },
@@ -630,8 +630,8 @@ test('selectMilestone routes Fuzz Monkey issues to active release milestone and 
 });
 
 test('isAuthorizedTrigger sweep mode allows OWNER, trusted MEMBER, and github-actions[bot] while rejecting untrusted users', () => {
-  const openOwner = { state: 'open', author_association: 'OWNER', user: { login: 'ookla-ariel-ride' } };
-  const openTrustedMember = { state: 'open', author_association: 'MEMBER', user: { login: 'ookla-ariel-ride' } };
+  const openOwner = { state: 'open', author_association: 'OWNER', user: { login: 'ariel-ookla-ride' } };
+  const openTrustedMember = { state: 'open', author_association: 'MEMBER', user: { login: 'ariel-ookla-ride' } };
   const openBot = { state: 'open', author_association: 'NONE', user: { login: 'github-actions[bot]' } };
   const openUntrustedMember = { state: 'open', author_association: 'MEMBER', user: { login: 'other-member' } };
   const openExternal = { state: 'open', author_association: 'NONE', user: { login: 'external-user' } };
@@ -641,17 +641,17 @@ test('isAuthorizedTrigger sweep mode allows OWNER, trusted MEMBER, and github-ac
 
   assert.equal(isAuthorizedTrigger({ issue: openOwner, triggerMode: 'sweep', trustedLogins: '' }), true);
   assert.equal(
-    isAuthorizedTrigger({ issue: openTrustedMember, triggerMode: 'sweep', trustedLogins: 'ookla-ariel-ride' }),
+    isAuthorizedTrigger({ issue: openTrustedMember, triggerMode: 'sweep', trustedLogins: 'ariel-ookla-ride' }),
     true
   );
   assert.equal(isAuthorizedTrigger({ issue: openBot, triggerMode: 'sweep', trustedLogins: '' }), true);
 
   assert.equal(
-    isAuthorizedTrigger({ issue: openUntrustedMember, triggerMode: 'sweep', trustedLogins: 'ookla-ariel-ride' }),
+    isAuthorizedTrigger({ issue: openUntrustedMember, triggerMode: 'sweep', trustedLogins: 'ariel-ookla-ride' }),
     false
   );
   assert.equal(
-    isAuthorizedTrigger({ issue: openExternal, triggerMode: 'sweep', trustedLogins: 'ookla-ariel-ride' }),
+    isAuthorizedTrigger({ issue: openExternal, triggerMode: 'sweep', trustedLogins: 'ariel-ookla-ride' }),
     false
   );
   assert.equal(isAuthorizedTrigger({ issue: openOtherBot, triggerMode: 'sweep', trustedLogins: '' }), false);
@@ -834,7 +834,7 @@ test('runCli sweep mode triages authorized bot/owner triage:needed issues, skips
     process.env.ISSUE_NUMBER = '';
     process.env.MODEL = DEFAULT_MODEL;
     process.env.TRIGGER_MODE = 'sweep';
-    process.env.TRUSTED_LOGINS = 'ookla-ariel-ride';
+    process.env.TRUSTED_LOGINS = 'ariel-ookla-ride';
     process.env.MAX_SWEEP_ISSUES = '1';
     process.env.REPO_DIR = os.tmpdir();
 
@@ -854,7 +854,7 @@ test('runCli sweep mode triages authorized bot/owner triage:needed issues, skips
 
     // Assigned to trusted maintainer
     const assigneePost = mutations.find((m) => m.method === 'POST' && m.url.endsWith('/issues/13/assignees'));
-    assert.deepEqual(assigneePost?.body?.assignees, ['ookla-ariel-ride']);
+    assert.deepEqual(assigneePost?.body?.assignees, ['ariel-ookla-ride']);
 
     // Comment must be posted BEFORE removing `triage: needed` so failed comment writes stay retryable
     const commentPostIdx = mutations.findIndex((m) => m.method === 'POST' && m.url.endsWith('/issues/13/comments'));
@@ -980,7 +980,7 @@ test('runCli sweep mode counts failed inference attempts against MAX_SWEEP_ISSUE
     process.env.ISSUE_NUMBER = '';
     process.env.MODEL = DEFAULT_MODEL;
     process.env.TRIGGER_MODE = 'sweep';
-    process.env.TRUSTED_LOGINS = 'ookla-ariel-ride';
+    process.env.TRUSTED_LOGINS = 'ariel-ookla-ride';
     process.env.MAX_SWEEP_ISSUES = '1';
     process.env.SWEEP_DISCOVER_ONLY = '';
     process.env.REPO_DIR = os.tmpdir();

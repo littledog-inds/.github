@@ -19,10 +19,10 @@ on:
 if: >-
   (github.event_name == 'issues' &&
    (github.event.issue.author_association == 'OWNER' ||
-    (github.event.issue.author_association == 'MEMBER' && github.event.issue.user.login == 'ookla-ariel-ride'))) ||
+    (github.event.issue.author_association == 'MEMBER' && github.event.issue.user.login == 'ariel-ookla-ride'))) ||
   (github.event_name == 'issue_comment' && !github.event.issue.pull_request &&
    (github.event.comment.author_association == 'OWNER' ||
-    (github.event.comment.author_association == 'MEMBER' && github.event.comment.user.login == 'ookla-ariel-ride')) &&
+    (github.event.comment.author_association == 'MEMBER' && github.event.comment.user.login == 'ariel-ookla-ride')) &&
    (github.event.comment.body == '/triage' || startsWith(github.event.comment.body, '/triage ')))
 permissions:
   contents: read

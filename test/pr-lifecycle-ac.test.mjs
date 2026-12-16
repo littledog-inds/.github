@@ -105,7 +105,7 @@ test('parseBoolEnv, parseExemptAuthors, and isExemptPr require trusted provenanc
   assert.equal(
     isExemptPr(
       {
-        user: { login: 'ookla-ariel-ride' },
+        user: { login: 'ariel-ookla-ride' },
         author_association: 'OWNER',
         head: { ref: 'release/v2.15.0', repo: { full_name: repo } },
       },
@@ -661,7 +661,7 @@ test('runGate end-to-end: validates base/head/closing-ref stability, detects inc
   const pr2 = {
     number: 2,
     title: 'feat: wire gate',
-    user: { login: 'ookla-ariel-ride' },
+    user: { login: 'ariel-ookla-ride' },
     author_association: 'OWNER',
     labels: [],
     changed_files: 1,
