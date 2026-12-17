@@ -23,10 +23,65 @@ import { redactPersonalPaths, parseOptionalCommentId, detectMaliciousSpamComment
 
 export const GITHUB_API_BASE = 'https://api.github.com';
 export const GITHUB_MODELS_ENDPOINT = 'https://models.github.ai/inference/chat/completions';
+export const JEV_API_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
 export const AI_TRIAGE_MARKER = '<!-- hm-gh-models-triage -->';
 export const DEFAULT_MODEL = 'openai/gpt-4.1-mini';
+export const DEFAULT_JEV_MODEL = 'jev-1.14.0';
+export const DEFAULT_JEV_MODE = 'off';
+export const DEFAULT_JEV_CONFIDENCE_THRESHOLD = 0.75;
+export const DEFAULT_JEV_BORDERLINE_LOW = 0.3;
+export const DEFAULT_JEV_AREA_THRESHOLD = 0.7;
+export const DEFAULT_JEV_TIMEOUT_MS = 10_000;
 
 const MODEL_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}\/[a-z0-9][a-z0-9._-]{0,79}$/i;
+const JEV_MODEL_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const JEV_MODES = new Set(['off', 'shadow', 'primary']);
+const MAX_JEV_REQUEST_BYTES = 96 * 1024;
+const MAX_JEV_RESPONSE_BYTES = 64 * 1024;
+const JEV_SECRET_REDACTION_PATTERNS = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b/g,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
+  /\bsk-(?:proj-|ant-[a-z0-9-]+-)?[A-Za-z0-9_-]{20,}\b/g,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
+  /\bxox[baprs]-[0-9A-Za-z-]{16,}\b/g,
+  /\bAIza[0-9A-Za-z_-]{35}\b/g,
+  /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}\b/gi,
+  /((?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|secret[_-]?key)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\\r\n]){4,}"|'(?:\\.|[^'\\\r\n]){4,}')/gi,
+  /((?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|secret[_-]?key)["']?\s*[:=]\s*)[A-Za-z0-9._~+/=-]{12,}/gi,
+];
+const JEV_TYPE_DESCRIPTIONS = Object.freeze({
+  'type: bug': 'Broken behavior, crash, regression, test failure, or incorrect output in existing functionality',
+  'type: feature': 'New user-facing capability, command, UI view, workflow option, or enhancement request',
+  'type: chore': 'Routine maintenance, refactoring, dependency update, cleanup, or internal hygiene with no new user feature',
+  'type: docs': 'Documentation, README, changelog, comments, or usage guide updates only',
+  'type: perf': 'Latency, throughput, memory, startup speed, or resource-usage optimization',
+  'type: security': 'Security vulnerability, hardening, auth/permission boundary, secret protection, or supply-chain defense',
+  'type: tooling': 'CI workflow, linter, test harness, release automation, or developer/agent tooling change',
+});
+const JEV_SCORE_CRITERIA = Object.freeze({
+  impact: Object.freeze([
+    'Minimal impact: minor polish, typo, or tiny internal tweak with negligible user effect',
+    'Low impact: niche edge case, cosmetic issue, or small quality-of-life improvement',
+    'Moderate impact: affects a meaningful subset of users or workflows, with a workaround',
+    'High impact: major broken feature, frequent pain point, or high-value capability for most users',
+    'Critical impact: widespread crash, data loss, security vulnerability, or completely broken default workflow',
+  ]),
+  confidence: Object.freeze([
+    'Very unclear: vague request with missing context, reproduction steps, or design direction',
+    'Low clarity: general goal is known, but root cause or implementation approach is uncertain',
+    'Moderate clarity: problem and direction are understandable, with some open details to investigate',
+    'High clarity: problem, affected files or scope, and expected behavior are clearly described',
+    'Certain: exact root cause, reproduction, or concrete specification and acceptance criteria are given',
+  ]),
+  ease: Object.freeze([
+    'Major redesign or multi-day architecture overhaul touching many subsystems (XL)',
+    'Large multi-module effort taking more than 8 hours with significant risk or coordination (XL)',
+    'Medium-large work taking 3 to 8 hours across several files and test suites (L)',
+    'Small-medium change taking 1 to 3 hours in a bounded area with focused unit tests (M)',
+    'Quick isolated fix or tweak taking under 1 hour in one or two files (S)',
+  ]),
+});
 const CONTEXT_ROOTS = ['src', 'bin', 'scripts', '.github'];
 const IGNORED_DIRS = new Set(['.git', 'node_modules', '.triage-kit']);
 const EXCLUSIVE_PREFIXES = ['type: ', 'priority: ', 'effort: '];
@@ -72,6 +127,33 @@ export function validateModelId(model) {
   const trimmed = model.trim();
   if (!trimmed || trimmed.includes('..') || !MODEL_ID_RE.test(trimmed)) {
     throw new Error(`Invalid model ID: "${trimmed}"`);
+  }
+  return trimmed;
+}
+
+/**
+ * Validate a TypeSafe Jev model identifier (e.g. `jev-1.14.0`).
+ * Throws an Error when empty or malformed.
+ */
+export function validateJevModelId(model) {
+  if (typeof model !== 'string') {
+    throw new Error(`Invalid Jev model ID: "${String(model)}"`);
+  }
+  const trimmed = model.trim();
+  if (!trimmed || trimmed.includes('..') || !JEV_MODEL_ID_RE.test(trimmed)) {
+    throw new Error(`Invalid Jev model ID: "${trimmed}"`);
+  }
+  return trimmed;
+}
+
+/**
+ * Parse `AI_TRIAGE_JEV_MODE` (`off`, `shadow`, or `primary`; empty defaults to `off`).
+ */
+export function parseJevMode(raw) {
+  const trimmed = String(raw ?? '').trim().toLowerCase();
+  if (!trimmed) return DEFAULT_JEV_MODE;
+  if (!JEV_MODES.has(trimmed)) {
+    throw new Error(`Invalid AI_TRIAGE_JEV_MODE: "${trimmed}" (expected "off", "shadow", or "primary")`);
   }
   return trimmed;
 }
@@ -645,6 +727,7 @@ export function parseModelResponse(rawContent, repoLabels = [], options = {}) {
  */
 export function formatTriageComment({
   model = DEFAULT_MODEL,
+  backend = 'github-models',
   triage,
   effectiveType = '',
   effectivePriority = '',
@@ -652,7 +735,9 @@ export function formatTriageComment({
   milestone = null,
   dateStr = '',
 } = {}) {
-  const safeModel = validateModelId(model);
+  const isJev = backend === 'jev';
+  const safeModel = isJev ? validateJevModelId(model) : validateModelId(model);
+  const providerName = isJev ? 'TypeSafe Jev' : 'GitHub Models';
   const date = dateStr || new Date().toISOString().slice(0, 10);
   const typeDisplay = effectiveType || triage?.type || 'unclassified';
 
@@ -680,7 +765,7 @@ export function formatTriageComment({
 
   const lines = [
     AI_TRIAGE_MARKER,
-    `**Triage (${date} · Automated via GitHub Actions / GitHub Models (\`${safeModel}\`)):** type \`${typeDisplay}\`, ${priorityDisplay}, effort ${effortDisplay}. ICE = impact ${triage.impact} × confidence ${triage.confidence} × ease ${triage.ease} = **${triage.ice}** (P1 >= 36, P2 18-35, P3 < 18)${trailingFloorNote}.`,
+    `**Triage (${date} · Automated via GitHub Actions / ${providerName} (\`${safeModel}\`)):** type \`${typeDisplay}\`, ${priorityDisplay}, effort ${effortDisplay}. ICE = impact ${triage.impact} × confidence ${triage.confidence} × ease ${triage.ease} = **${triage.ice}** (P1 >= 36, P2 18-35, P3 < 18)${trailingFloorNote}.`,
   ];
 
   if (triage.summary) {
@@ -708,7 +793,7 @@ export function formatTriageComment({
 
   lines.push(
     '',
-    '_Triaged automatically by GitHub Actions (GitHub Models). Comment `/triage` to re-run or override labels directly._'
+    `_Triaged automatically by GitHub Actions (${providerName}). Comment \`/triage\` to re-run or override labels directly._`
   );
 
   return redactPersonalPaths(lines.join('\n')).text;
@@ -845,6 +930,476 @@ function buildPrompts({ repo, issueNumber, redactedTitle, redactedBody, repoLabe
   return { systemPrompt, userPrompt: userParts.join('\n') };
 }
 
+function redactForJev(text, extraTokens = []) {
+  let out = redactPersonalPaths(String(text || '')).text;
+  for (const token of extraTokens) {
+    const t = String(token || '');
+    if (t.length >= 6) out = out.split(t).join('[REDACTED]');
+  }
+  for (const re of JEV_SECRET_REDACTION_PATTERNS) {
+    out = out.replace(re, (match, prefix) => (prefix ? `${prefix}[REDACTED]` : '[REDACTED]'));
+  }
+  return out;
+}
+
+function roundCalibrated(n) {
+  if (!Number.isFinite(n)) return 0;
+  return Math.round(Math.min(1, Math.max(0, n)) * 1000) / 1000;
+}
+
+function isValidProbability(v) {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1;
+}
+
+/**
+ * Build a batched TypeSafe System One (`jev-1.14.0`) triage request for `POST /v1/systemone`.
+ * All question wording, criteria, and thresholds live here for easy auditing.
+ */
+export function buildJevTriageRequest({
+  repo = '',
+  issueNumber = 0,
+  redactedTitle = '',
+  redactedBody = '',
+  repoLabels = [],
+  repoContext = { files: [], excerpts: [] },
+  model = DEFAULT_JEV_MODEL,
+  apiKey = '',
+} = {}) {
+  const safeModel = validateJevModelId(model);
+  const extraTokens = apiKey ? [apiKey] : [];
+  const typeLabels = [...new Set((repoLabels || []).filter((l) => typeof l === 'string' && l.startsWith('type: ')))].sort();
+  const areaLabels = [...new Set((repoLabels || []).filter((l) => typeof l === 'string' && l.startsWith('area: ')))].sort();
+
+  const questions = {};
+  if (typeLabels.length >= 2) {
+    const typeCriteria = {};
+    for (const label of typeLabels) {
+      const slug = label.slice('type: '.length).trim();
+      typeCriteria[label] = JEV_TYPE_DESCRIPTIONS[label] || `Issue categorized as "${slug}"`;
+    }
+    questions.type = {
+      type: 'choice',
+      instructions: 'Which repository type label best classifies the issue in `title` and `body`?',
+      criteria: typeCriteria,
+    };
+    questions.has_type = {
+      type: 'noul',
+      instructions: 'Does the issue in `title` and `body` clearly belong to one of the repository type categories?',
+      criteria: {
+        true: 'The issue describes a recognizable bug, feature, chore, docs, performance, security, or tooling item',
+        false: 'The issue is empty, gibberish, spam, or unclassifiable into any repository type category',
+      },
+    };
+  } else if (typeLabels.length === 1) {
+    const onlyType = typeLabels[0];
+    questions.type_single = {
+      type: 'noul',
+      instructions: `Does the issue in \`title\` and \`body\` belong to the "${onlyType}" category?`,
+      criteria: {
+        true: JEV_TYPE_DESCRIPTIONS[onlyType] || `The issue fits "${onlyType}"`,
+        false: `The issue does not fit "${onlyType}"`,
+      },
+    };
+  }
+
+  const areaMap = [];
+  for (let i = 0; i < areaLabels.length; i++) {
+    const label = areaLabels[i];
+    const areaName = label.slice('area: '.length).trim();
+    const id = `area__${i}`;
+    areaMap.push({ id, label });
+    questions[id] = {
+      type: 'noul',
+      instructions: `Does the issue in \`title\` and \`body\` primarily affect the "${areaName}" subsystem or area of the repository?`,
+      criteria: {
+        true: `The issue directly concerns code, behavior, UX, or workflows in the "${areaName}" area`,
+        false: `The issue is primarily about other areas and only mentions "${areaName}" incidentally or not at all`,
+      },
+    };
+  }
+
+  questions.impact = {
+    type: 'score',
+    instructions: 'How high is the user or system impact of the issue in `title` and `body`?',
+    criteria: [...JEV_SCORE_CRITERIA.impact],
+  };
+  questions.confidence = {
+    type: 'score',
+    instructions: 'How clear and well-specified are the problem and expected solution in `title` and `body`?',
+    criteria: [...JEV_SCORE_CRITERIA.confidence],
+  };
+  questions.ease = {
+    type: 'score',
+    instructions: 'How small and easy to implement is the change described in `title`, `body`, and `files`?',
+    criteria: [...JEV_SCORE_CRITERIA.ease],
+  };
+  questions.is_p0 = {
+    type: 'noul',
+    instructions: 'Is the issue in `title` and `body` an urgent P0 emergency requiring immediate stop-the-line action?',
+    criteria: {
+      true: 'Active security vulnerability, data loss, immediate crash on normal startup, or completely broken default workflow',
+      false: 'Regular bug, feature request, chore, optimization, or issue with an acceptable workaround',
+    },
+  };
+
+  const safeTitle = redactForJev(redactedTitle, extraTokens).slice(0, 300);
+  let safeBody = redactForJev(redactedBody, extraTokens).slice(0, 6000);
+  const safeFiles = (Array.isArray(repoContext?.files) ? repoContext.files : [])
+    .slice(0, 120)
+    .map((f) => redactForJev(f, extraTokens));
+  let safeExcerpts = (Array.isArray(repoContext?.excerpts) ? repoContext.excerpts : []).map((ex) => ({
+    path: redactForJev(ex?.path || '', extraTokens),
+    content: redactForJev(ex?.content || '', extraTokens),
+    truncated: Boolean(ex?.truncated),
+  }));
+
+  const buildBody = (bodyText, excerptsList) => ({
+    model: safeModel,
+    state: {
+      repository: String(repo || ''),
+      issue_number: Number(issueNumber) || 0,
+      title: safeTitle,
+      body: bodyText || '(empty)',
+      ...(safeFiles.length > 0 ? { files: safeFiles } : {}),
+      ...(excerptsList.length > 0 ? { excerpts: excerptsList } : {}),
+    },
+    questions,
+  });
+
+  let requestBody = buildBody(safeBody, safeExcerpts);
+  let payload = JSON.stringify(requestBody);
+  if (Buffer.byteLength(payload, 'utf8') > MAX_JEV_REQUEST_BYTES) {
+    // Drop excerpts first, then trim body if still oversized
+    safeExcerpts = [];
+    requestBody = buildBody(safeBody, safeExcerpts);
+    payload = JSON.stringify(requestBody);
+  }
+  if (Buffer.byteLength(payload, 'utf8') > MAX_JEV_REQUEST_BYTES) {
+    const overhead = Buffer.byteLength(JSON.stringify(buildBody('', [])), 'utf8');
+    const budget = Math.max(0, MAX_JEV_REQUEST_BYTES - overhead - 64);
+    safeBody = Buffer.from(safeBody, 'utf8').subarray(0, budget).toString('utf8');
+    requestBody = buildBody(safeBody, []);
+    payload = JSON.stringify(requestBody);
+  }
+  if (Buffer.byteLength(payload, 'utf8') > MAX_JEV_REQUEST_BYTES) {
+    throw new Error('Jev request payload exceeds size limit');
+  }
+
+  return {
+    model: safeModel,
+    requestBody,
+    payload,
+    typeLabels,
+    areaMap,
+  };
+}
+
+function parseScoreAnswer(answer, name) {
+  if (!answer || answer.type !== 'score' || typeof answer.score !== 'number' || !Number.isFinite(answer.score)) {
+    throw new Error(`Invalid Jev score answer for "${name}"`);
+  }
+  if (answer.score < 0 || answer.score > 4) {
+    throw new Error(`Jev score out of range [0..4] for "${name}": ${answer.score}`);
+  }
+  const levelIdx = Math.min(4, Math.max(0, Math.round(answer.score)));
+  const probs = answer.probabilities && typeof answer.probabilities === 'object' ? answer.probabilities : null;
+  let selectedProb = null;
+  if (probs && isValidProbability(probs[String(levelIdx)])) {
+    selectedProb = probs[String(levelIdx)];
+  } else if (isValidProbability(answer.confidence)) {
+    selectedProb = answer.confidence;
+  } else {
+    throw new Error(`Jev score answer for "${name}" missing valid probability/confidence`);
+  }
+  return {
+    value: levelIdx + 1,
+    rawScore: answer.score,
+    confidence: selectedProb,
+  };
+}
+
+/**
+ * Parse and validate a TypeSafe System One response into the normalized triage shape,
+ * applying deterministic ICE & bug/Fuzz Monkey priority floors and computing calibrated
+ * acceptance vs borderline fallback (`borderlineLow..confidenceThreshold`).
+ */
+export function parseJevTriageResponse(
+  parsed,
+  repoLabels = [],
+  {
+    typeLabels = null,
+    areaMap = [],
+    isFuzzMonkey = false,
+    existingType = '',
+    triggerMode = 'opened',
+    confidenceThreshold = DEFAULT_JEV_CONFIDENCE_THRESHOLD,
+    borderlineLow = DEFAULT_JEV_BORDERLINE_LOW,
+    areaThreshold = DEFAULT_JEV_AREA_THRESHOLD,
+  } = {}
+) {
+  const answers = parsed?.answers;
+  if (!answers || typeof answers !== 'object' || Array.isArray(answers)) {
+    throw new Error('Jev response missing answers object');
+  }
+
+  const labelSet = new Set(repoLabels || []);
+  const resolvedTypeLabels = Array.isArray(typeLabels)
+    ? typeLabels
+    : [...new Set((repoLabels || []).filter((l) => typeof l === 'string' && l.startsWith('type: ')))].sort();
+
+  const dimensions = {};
+  let type = '';
+  let typeConfidence = 1;
+  let typeBorderline = false;
+
+  if (resolvedTypeLabels.length >= 2) {
+    const typeAns = answers.type;
+    if (!typeAns || typeAns.type !== 'choice' || typeof typeAns.choice !== 'string') {
+      throw new Error('Invalid Jev choice answer for "type"');
+    }
+    const chosen = typeAns.choice.trim();
+    const probs = typeAns.probabilities && typeof typeAns.probabilities === 'object' ? typeAns.probabilities : null;
+    const rawProb =
+      probs && isValidProbability(probs[chosen])
+        ? probs[chosen]
+        : isValidProbability(typeAns.confidence)
+          ? typeAns.confidence
+          : null;
+    if (rawProb === null) {
+      throw new Error('Jev choice answer for "type" missing valid probability/confidence');
+    }
+    type = chosen.startsWith('type: ') && labelSet.has(chosen) ? chosen : '';
+    typeConfidence = rawProb;
+    dimensions.type = roundCalibrated(typeConfidence);
+
+    const hasTypeAns = answers.has_type;
+    if (!hasTypeAns || hasTypeAns.type !== 'noul' || !isValidProbability(hasTypeAns.noul)) {
+      throw new Error('Invalid Jev noul answer for "has_type"');
+    }
+    dimensions.hasType = roundCalibrated(hasTypeAns.noul);
+    if (hasTypeAns.noul < confidenceThreshold) {
+      typeBorderline = true;
+    }
+    if (!type) {
+      typeBorderline = true;
+    }
+  } else if (resolvedTypeLabels.length === 1) {
+    const singleAns = answers.type_single;
+    if (!singleAns || singleAns.type !== 'noul' || !isValidProbability(singleAns.noul)) {
+      throw new Error('Invalid Jev noul answer for "type_single"');
+    }
+    type = singleAns.noul >= confidenceThreshold ? resolvedTypeLabels[0] : '';
+    typeConfidence = Math.max(singleAns.noul, 1 - singleAns.noul);
+    dimensions.type = roundCalibrated(typeConfidence);
+    if (singleAns.noul > borderlineLow && singleAns.noul < confidenceThreshold) {
+      typeBorderline = true;
+    }
+  }
+
+  const impactParsed = parseScoreAnswer(answers.impact, 'impact');
+  const confidenceParsed = parseScoreAnswer(answers.confidence, 'confidence');
+  const easeParsed = parseScoreAnswer(answers.ease, 'ease');
+  dimensions.impact = roundCalibrated(impactParsed.confidence);
+  dimensions.confidence = roundCalibrated(confidenceParsed.confidence);
+  dimensions.ease = roundCalibrated(easeParsed.confidence);
+
+  const p0Ans = answers.is_p0;
+  if (!p0Ans || p0Ans.type !== 'noul' || !isValidProbability(p0Ans.noul)) {
+    throw new Error('Invalid Jev noul answer for "is_p0"');
+  }
+  const isP0Borderline = p0Ans.noul > borderlineLow && p0Ans.noul < confidenceThreshold;
+  const isP0 = p0Ans.noul >= confidenceThreshold;
+  const isP0Certainty = isP0 ? p0Ans.noul : p0Ans.noul <= borderlineLow ? 1 - p0Ans.noul : Math.max(p0Ans.noul, 1 - p0Ans.noul);
+  dimensions.isP0 = roundCalibrated(isP0Certainty);
+
+  const matchedAreas = [];
+  for (const entry of Array.isArray(areaMap) ? areaMap : []) {
+    const ans = answers[entry.id];
+    if (!ans) continue;
+    if (ans.type !== 'noul' || !isValidProbability(ans.noul)) {
+      throw new Error(`Invalid Jev noul answer for "${entry.id}"`);
+    }
+    if (ans.noul >= areaThreshold && entry.label.startsWith('area: ') && labelSet.has(entry.label)) {
+      matchedAreas.push({ label: entry.label, prob: ans.noul });
+    }
+  }
+  matchedAreas.sort((a, b) => b.prob - a.prob || a.label.localeCompare(b.label));
+  const areas = matchedAreas.slice(0, 3).map((m) => m.label);
+
+  const normalizedExistingType =
+    typeof existingType === 'string' && existingType.trim().startsWith('type: ') ? existingType.trim() : '';
+  const mode = String(triggerMode || 'opened').trim().toLowerCase();
+  const effectiveTypeForFloor =
+    mode === 'command' ? type || normalizedExistingType : normalizedExistingType || type;
+
+  const ice = computeIcePriority({
+    impact: impactParsed.value,
+    confidence: confidenceParsed.value,
+    ease: easeParsed.value,
+    isP0,
+    typeLabel: effectiveTypeForFloor,
+    isFuzzMonkey: isFuzzMonkey === true,
+  });
+
+  const coreConfidences = [
+    typeConfidence,
+    impactParsed.confidence,
+    confidenceParsed.confidence,
+    easeParsed.confidence,
+    isP0Certainty,
+  ];
+  if (resolvedTypeLabels.length >= 2) {
+    coreConfidences.push(answers.has_type.noul);
+  }
+  const rawMinConfidence = Math.min(...coreConfidences);
+  const calibratedConfidence = roundCalibrated(rawMinConfidence);
+  const isBorderline =
+    typeBorderline ||
+    isP0Borderline ||
+    (rawMinConfidence >= borderlineLow && rawMinConfidence < confidenceThreshold);
+  const accepted = !typeBorderline && !isP0Borderline && rawMinConfidence >= confidenceThreshold;
+
+  let rejectionReason = null;
+  if (!accepted) {
+    if (typeBorderline && !type) rejectionReason = 'unmatched-type';
+    else if (isP0Borderline) rejectionReason = `borderline-is_p0 (${roundCalibrated(p0Ans.noul)})`;
+    else if (rawMinConfidence < borderlineLow) rejectionReason = `low-confidence (${calibratedConfidence})`;
+    else rejectionReason = `borderline-confidence (${calibratedConfidence} < ${confidenceThreshold})`;
+  }
+
+  return {
+    triage: {
+      type,
+      areas,
+      ...ice,
+      summary: '',
+      rootCauseHint: '',
+      acceptanceCriteria: [],
+    },
+    calibratedConfidence,
+    isBorderline,
+    accepted,
+    rejectionReason,
+    dimensions,
+  };
+}
+
+/**
+ * Call TypeSafe Jev System One API (`POST https://api.typesafe.ai/v1/systemone`)
+ * with strict redirect refusal, 10s timeout, and bounded streaming response reading.
+ */
+export async function callJevTriage({
+  apiKey = '',
+  payload = '',
+  endpoint = JEV_API_ENDPOINT,
+  timeoutMs = DEFAULT_JEV_TIMEOUT_MS,
+  fetchImpl = fetch,
+} = {}) {
+  if (!apiKey) throw new Error('Missing TYPESAFE_API_KEY');
+  if (typeof payload !== 'string' || !payload.trim()) throw new Error('Missing Jev request payload');
+  if (Buffer.byteLength(payload, 'utf8') > MAX_JEV_REQUEST_BYTES) {
+    throw new Error('Jev request payload exceeds size limit');
+  }
+
+  const startedAt = Date.now();
+  const response = await fetchImpl(endpoint, {
+    method: 'POST',
+    redirect: 'error',
+    signal: AbortSignal.timeout(timeoutMs),
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: payload,
+  });
+
+  if (!response.ok) {
+    await response.body?.cancel?.();
+    const err = new Error(`Jev API failed (${response.status})`);
+    err.status = response.status;
+    throw err;
+  }
+
+  let rawText = '';
+  if (response.body && typeof response.body[Symbol.asyncIterator] === 'function') {
+    const chunks = [];
+    let bytes = 0;
+    for await (const chunk of response.body) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bytes += buf.length;
+      if (bytes > MAX_JEV_RESPONSE_BYTES) {
+        throw new Error('Jev response exceeds size limit');
+      }
+      chunks.push(buf);
+    }
+    rawText = Buffer.concat(chunks).toString('utf8');
+  } else {
+    rawText = await response.text();
+    if (Buffer.byteLength(rawText, 'utf8') > MAX_JEV_RESPONSE_BYTES) {
+      throw new Error('Jev response exceeds size limit');
+    }
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    throw new Error(`Failed to parse Jev JSON response: ${err.message}`);
+  }
+
+  return {
+    parsed,
+    latencyMs: Math.max(0, Date.now() - startedAt),
+  };
+}
+
+/**
+ * Compute structured agreement telemetry between Jev and GitHub Models triage outputs.
+ */
+export function compareTriageResults(jevResult, ghTriage, { issueNumber = 0, jevLatencyMs = null, ghLatencyMs = null } = {}) {
+  const jevTriage = jevResult?.triage || {};
+  const jevAreas = [...(Array.isArray(jevTriage.areas) ? jevTriage.areas : [])].sort();
+  const ghAreas = [...(Array.isArray(ghTriage?.areas) ? ghTriage.areas : [])].sort();
+  const areaMatch = jevAreas.length === ghAreas.length && jevAreas.every((a, idx) => a === ghAreas[idx]);
+  const ghAreaSet = new Set(ghAreas);
+  const sharedAreas = jevAreas.filter((a) => ghAreaSet.has(a));
+  const unionSize = new Set([...jevAreas, ...ghAreas]).size;
+  const areaJaccard = unionSize === 0 ? 1 : roundCalibrated(sharedAreas.length / unionSize);
+
+  const typeMatch = (jevTriage.type || '') === (ghTriage?.type || '');
+  const effortMatch = (jevTriage.effort || '') === (ghTriage?.effort || '');
+  const priorityMatch = (jevTriage.priority || '') === (ghTriage?.priority || '');
+
+  return {
+    issueNumber,
+    typeMatch,
+    areaMatch,
+    areaJaccard,
+    effortMatch,
+    priorityMatch,
+    allCoreMatch: typeMatch && effortMatch && priorityMatch,
+    calibratedConfidence: jevResult?.calibratedConfidence ?? 0,
+    wouldAcceptPrimary: Boolean(jevResult?.accepted),
+    rejectionReason: jevResult?.rejectionReason || null,
+    latencyMs: jevLatencyMs,
+    githubModelsLatencyMs: ghLatencyMs,
+    jev: {
+      type: jevTriage.type || '',
+      areas: jevAreas,
+      effort: jevTriage.effort || '',
+      priority: jevTriage.priority || '',
+      ice: jevTriage.ice ?? null,
+    },
+    githubModels: {
+      type: ghTriage?.type || '',
+      areas: ghAreas,
+      effort: ghTriage?.effort || '',
+      priority: ghTriage?.priority || '',
+      ice: ghTriage?.ice ?? null,
+    },
+  };
+}
+
 async function callGitHubModels(token, model, systemPrompt, userPrompt, { maxAttempts = 2, retryDelayMs = 1500 } = {}) {
   let lastErr = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -904,6 +1459,11 @@ async function triageSingleIssue({
   expectedIssueNumber,
   issue,
   model,
+  jevMode = DEFAULT_JEV_MODE,
+  jevModel = DEFAULT_JEV_MODEL,
+  typesafeApiKey = '',
+  jevTimeoutMs = DEFAULT_JEV_TIMEOUT_MS,
+  jevConfidenceThreshold = DEFAULT_JEV_CONFIDENCE_THRESHOLD,
   triggerMode,
   labelMode,
   trustedLogins,
@@ -935,7 +1495,115 @@ async function triageSingleIssue({
     repoContext,
   });
 
-  const rawModelOutput = await callGitHubModels(token, model, systemPrompt, userPrompt);
+  const runJevAttempt = async () => {
+    if (!typesafeApiKey) {
+      return { ok: false, reason: 'missing TYPESAFE_API_KEY', latencyMs: 0 };
+    }
+    const startedAt = Date.now();
+    try {
+      const jevReq = buildJevTriageRequest({
+        repo,
+        issueNumber,
+        redactedTitle,
+        redactedBody,
+        repoLabels,
+        repoContext,
+        model: jevModel,
+        apiKey: typesafeApiKey,
+      });
+      const { parsed, latencyMs } = await callJevTriage({
+        apiKey: typesafeApiKey,
+        payload: jevReq.payload,
+        timeoutMs: jevTimeoutMs,
+      });
+      return { ok: true, parsed, jevReq, latencyMs };
+    } catch (err) {
+      return { ok: false, reason: err?.message || String(err), latencyMs: Math.max(0, Date.now() - startedAt) };
+    }
+  };
+
+  let rawModelOutput = null;
+  let ghLatencyMs = null;
+  let jevAttempt = null;
+  let chosenBackend = 'github-models';
+  let chosenModel = model;
+  let jevPrimaryResult = null;
+
+  if (jevMode === 'primary') {
+    jevAttempt = await runJevAttempt();
+    if (jevAttempt.ok) {
+      try {
+        const preLabels = (issue.labels || []).map((l) => (typeof l === 'string' ? l : l.name));
+        const preExistingType = preLabels.find((l) => l.startsWith('type: ')) || '';
+        const preCheck = parseJevTriageResponse(jevAttempt.parsed, repoLabels, {
+          typeLabels: jevAttempt.jevReq.typeLabels,
+          areaMap: jevAttempt.jevReq.areaMap,
+          isFuzzMonkey: isFuzzMonkeyIssue(issue),
+          existingType: preExistingType,
+          triggerMode: labelMode,
+          confidenceThreshold: jevConfidenceThreshold,
+        });
+        if (preCheck.accepted) {
+          chosenBackend = 'jev';
+          chosenModel = jevAttempt.jevReq.model;
+          jevPrimaryResult = preCheck;
+        } else {
+          console.log(
+            `[ai-triage][jev-primary] ${JSON.stringify({
+              issueNumber,
+              accepted: false,
+              fallback: 'github-models',
+              reason: preCheck.rejectionReason,
+              calibratedConfidence: preCheck.calibratedConfidence,
+              latencyMs: jevAttempt.latencyMs,
+            })}`
+          );
+        }
+      } catch (err) {
+        console.log(
+          `[ai-triage][jev-primary] ${JSON.stringify({
+            issueNumber,
+            accepted: false,
+            fallback: 'github-models',
+            reason: err?.message || String(err),
+            latencyMs: jevAttempt.latencyMs,
+          })}`
+        );
+      }
+    } else {
+      console.log(
+        `[ai-triage][jev-primary] ${JSON.stringify({
+          issueNumber,
+          accepted: false,
+          fallback: 'github-models',
+          reason: jevAttempt.reason,
+          latencyMs: jevAttempt.latencyMs,
+        })}`
+      );
+    }
+
+    if (chosenBackend !== 'jev') {
+      const ghStart = Date.now();
+      rawModelOutput = await callGitHubModels(token, model, systemPrompt, userPrompt);
+      ghLatencyMs = Math.max(0, Date.now() - ghStart);
+    }
+  } else if (jevMode === 'shadow') {
+    const ghStart = Date.now();
+    const [ghOut, jevOut] = await Promise.all([
+      callGitHubModels(token, model, systemPrompt, userPrompt).then((out) => ({
+        out,
+        latencyMs: Math.max(0, Date.now() - ghStart),
+      })),
+      runJevAttempt(),
+    ]);
+    rawModelOutput = ghOut.out;
+    ghLatencyMs = ghOut.latencyMs;
+    jevAttempt = jevOut;
+  } else {
+    const ghStart = Date.now();
+    rawModelOutput = await callGitHubModels(token, model, systemPrompt, userPrompt);
+    ghLatencyMs = Math.max(0, Date.now() - ghStart);
+  }
 
   // Re-fetch issue snapshot before mutations so label/milestone/assignee changes stay accurate
   const freshIssue = await ghFetch(token, issuePath);
@@ -958,11 +1626,78 @@ async function triageSingleIssue({
 
   const fuzzMonkey = isFuzzMonkeyIssue(freshIssue);
   const existingType = existingLabels.find((l) => l.startsWith('type: ')) || '';
-  const triage = parseModelResponse(rawModelOutput, repoLabels, {
-    isFuzzMonkey: fuzzMonkey,
-    existingType,
-    triggerMode: labelMode,
-  });
+
+  let triage;
+  if (chosenBackend === 'jev' && jevAttempt?.ok) {
+    // Re-evaluate deterministic priority floors against the fresh issue snapshot
+    jevPrimaryResult = parseJevTriageResponse(jevAttempt.parsed, repoLabels, {
+      typeLabels: jevAttempt.jevReq.typeLabels,
+      areaMap: jevAttempt.jevReq.areaMap,
+      isFuzzMonkey: fuzzMonkey,
+      existingType,
+      triggerMode: labelMode,
+      confidenceThreshold: jevConfidenceThreshold,
+    });
+    triage = jevPrimaryResult.triage;
+    console.log(
+      `[ai-triage][jev-primary] ${JSON.stringify({
+        issueNumber,
+        accepted: true,
+        calibratedConfidence: jevPrimaryResult.calibratedConfidence,
+        latencyMs: jevAttempt.latencyMs,
+        type: triage.type,
+        areas: triage.areas,
+        priority: triage.priority,
+        effort: triage.effort,
+        ice: triage.ice,
+      })}`
+    );
+  } else {
+    triage = parseModelResponse(rawModelOutput, repoLabels, {
+      isFuzzMonkey: fuzzMonkey,
+      existingType,
+      triggerMode: labelMode,
+    });
+  }
+
+  if (jevMode === 'shadow') {
+    if (jevAttempt?.ok) {
+      try {
+        const shadowParsed = parseJevTriageResponse(jevAttempt.parsed, repoLabels, {
+          typeLabels: jevAttempt.jevReq.typeLabels,
+          areaMap: jevAttempt.jevReq.areaMap,
+          isFuzzMonkey: fuzzMonkey,
+          existingType,
+          triggerMode: labelMode,
+          confidenceThreshold: jevConfidenceThreshold,
+        });
+        const telemetry = compareTriageResults(shadowParsed, triage, {
+          issueNumber,
+          jevLatencyMs: jevAttempt.latencyMs,
+          ghLatencyMs,
+        });
+        console.log(`[ai-triage][jev-shadow] ${JSON.stringify(telemetry)}`);
+      } catch (err) {
+        console.log(
+          `[ai-triage][jev-shadow] ${JSON.stringify({
+            issueNumber,
+            skipped: true,
+            reason: err?.message || String(err),
+            latencyMs: jevAttempt.latencyMs,
+          })}`
+        );
+      }
+    } else {
+      console.log(
+        `[ai-triage][jev-shadow] ${JSON.stringify({
+          issueNumber,
+          skipped: true,
+          reason: jevAttempt?.reason || 'unknown',
+          latencyMs: jevAttempt?.latencyMs ?? 0,
+        })}`
+      );
+    }
+  }
 
   const { toAdd, toRemove, finalLabels } = selectLabelsToApply({
     existingLabels,
@@ -1035,7 +1770,8 @@ async function triageSingleIssue({
 
   // Upsert attributed AI triage comment BEFORE removing `triage: needed` so failed comment writes remain retryable
   const commentBody = formatTriageComment({
-    model,
+    model: chosenModel,
+    backend: chosenBackend,
     triage,
     effectiveType,
     effectivePriority,
@@ -1096,6 +1832,9 @@ export async function runCli() {
   const rawIssueNumber = String(process.env.ISSUE_NUMBER || '').trim();
   const issueNumber = rawIssueNumber ? Number(rawIssueNumber) : 0;
   const model = validateModelId(process.env.MODEL || DEFAULT_MODEL);
+  const jevMode = parseJevMode(process.env.AI_TRIAGE_JEV_MODE);
+  const jevModel = validateJevModelId(process.env.JEV_MODEL || DEFAULT_JEV_MODEL);
+  const typesafeApiKey = String(process.env.TYPESAFE_API_KEY || '').trim();
   const triggerMode = String(process.env.TRIGGER_MODE || 'opened').trim().toLowerCase();
   const commentId = parseOptionalCommentId(process.env.COMMENT_ID);
   const trustedLogins = parseTrustedLogins(process.env.TRUSTED_LOGINS || '');
@@ -1249,6 +1988,9 @@ export async function runCli() {
             expectedIssueNumber: candidateNum,
             issue: currentIssue,
             model,
+            jevMode,
+            jevModel,
+            typesafeApiKey,
             triggerMode: 'sweep',
             labelMode: 'opened',
             trustedLogins,
@@ -1342,6 +2084,9 @@ export async function runCli() {
     expectedIssueNumber: issueNumber,
     issue,
     model,
+    jevMode,
+    jevModel,
+    typesafeApiKey,
     triggerMode,
     labelMode: triggerMode === 'sweep' ? 'opened' : triggerMode,
     trustedLogins,
