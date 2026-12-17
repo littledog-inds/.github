@@ -189,6 +189,15 @@ function runBootstrapPs1(args, fakeBinDir, extraEnv = {}) {
   });
 }
 
+function readOptionalUtf8(filePath) {
+  try {
+    return fs.readFileSync(filePath, 'utf8');
+  } catch (err) {
+    if (err?.code === 'ENOENT') return '';
+    throw err;
+  }
+}
+
 function assertValidCallerSuite(suiteDir, expectedSha) {
   const actualFiles = fs.readdirSync(suiteDir).sort();
   assert.deepEqual(
@@ -462,7 +471,7 @@ test('bootstrap-repo.sh scaffolds the standard caller workflow suite with dry-ru
       new RegExp(`\\[dry-run\\] Workflow suite \\(${DEFAULT_FAKE_SHA}\\): 9 written, 0 overwritten, 0 skipped, 0 unchanged`)
     );
     assert.equal(fs.existsSync(suiteDir), false, 'dry-run must not create directories or files');
-    const dryGhCalls = fs.existsSync(ghLog) ? fs.readFileSync(ghLog, 'utf8').trim().split('\n').filter(Boolean) : [];
+    const dryGhCalls = readOptionalUtf8(ghLog).trim().split('\n').filter(Boolean);
     assert.ok(
       dryGhCalls.every((line) => line.startsWith('api ')),
       `dry-run must only invoke read-only gh api, got: ${dryGhCalls.join('; ')}`
@@ -492,7 +501,7 @@ test('bootstrap-repo.sh scaffolds the standard caller workflow suite with dry-ru
     assert.equal(fs.readFileSync(path.join(suiteDir, 'secrets.yml'), 'utf8'), customSecrets);
 
     // 4. --dry-run with --force-workflows previews overwrites without modifying disk or calling gh api when --pin-sha is set
-    fs.writeFileSync(ghLog, '', 'utf8');
+    const dryForceGhLog = path.join(fakeBin, 'gh-dry-force.log');
     const dryForceRes = runBootstrapSh(
       [
         'littledog-inds/example',
@@ -504,7 +513,7 @@ test('bootstrap-repo.sh scaffolds the standard caller workflow suite with dry-ru
         '--force-workflows',
       ],
       fakeBin,
-      { FAKE_GH_LOG: ghLog }
+      { FAKE_GH_LOG: dryForceGhLog }
     );
     assert.equal(dryForceRes.status, 0, dryForceRes.stderr || dryForceRes.stdout);
     assert.match(
@@ -512,7 +521,7 @@ test('bootstrap-repo.sh scaffolds the standard caller workflow suite with dry-ru
       new RegExp(`\\[dry-run\\] Workflow suite \\(${ALT_PIN_SHA}\\): 0 written, 9 overwritten, 0 skipped, 0 unchanged`)
     );
     assert.equal(fs.readFileSync(path.join(suiteDir, 'secrets.yml'), 'utf8'), customSecrets);
-    assert.equal(fs.readFileSync(ghLog, 'utf8').trim(), '', '--dry-run + --pin-sha must make zero gh calls');
+    assert.equal(readOptionalUtf8(dryForceGhLog).trim(), '', '--dry-run + --pin-sha must make zero gh calls');
 
     // 5. --force-workflows with --pin-sha updates all 9 workflows cleanly, then second force run is unchanged
     const forceRes = runBootstrapSh(
@@ -541,17 +550,19 @@ test('bootstrap-repo.sh scaffolds the standard caller workflow suite with dry-ru
     assert.equal(badSha.status, 2);
     assert.match(badSha.stderr, /40-character lowercase commit SHA/);
 
-    const multilineSha = spawnSync(
-      resolveBashPath(),
-      ['-c', 'bash "$1" littledog-inds/example --pin-sha "$(printf \'%s\\n%s\' "$2" extra)"', '_', BOOTSTRAP_SH, ALT_PIN_SHA],
-      {
-        cwd: REPO_ROOT,
-        encoding: 'utf8',
-        shell: false,
-        windowsHide: true,
-        env: { ...process.env, PATH: `${fakeBin}${path.delimiter}${process.env.PATH || ''}` },
-      }
+    const multilineWrapper = path.join(workDir, 'run-multiline-sha.sh');
+    fs.writeFileSync(
+      multilineWrapper,
+      'exec bash "$1" littledog-inds/example --pin-sha "$(printf \'%s\\n%s\' "$2" extra)"\n',
+      'utf8'
     );
+    const multilineSha = spawnSync(resolveBashPath(), [multilineWrapper, BOOTSTRAP_SH, ALT_PIN_SHA], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      shell: false,
+      windowsHide: true,
+      env: { ...process.env, PATH: `${fakeBin}${path.delimiter}${process.env.PATH || ''}` },
+    });
     assert.equal(multilineSha.status, 2);
     assert.match(multilineSha.stderr, /40-character lowercase commit SHA/);
 
