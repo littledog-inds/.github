@@ -302,7 +302,15 @@ test('reusable security and hygiene workflows enforce SHA pinning, minimal permi
     assert.match(yml, /\n {4}timeout-minutes: \d+\n/, `${name} must declare explicit timeout-minutes`);
     assert.match(yml, /\n {4}concurrency:\n/, `${name} must declare explicit concurrency`);
     assert.doesNotMatch(yml, /secrets:\s*inherit/, `${name} must not use secrets: inherit`);
-    assert.ok(yml.includes('persist-credentials: false'), `${name} must disable checkout credential persistence`);
+    if (yml.includes('actions/checkout@')) {
+      assert.ok(yml.includes('persist-credentials: false'), `${name} must disable checkout credential persistence`);
+    } else {
+      assert.match(
+        yml,
+        /\$\{GITHUB_SERVER_URL%\/\}\/littledog-inds\/\.github\/archive\/\$\{HELPER_REF\}\.tar\.gz/,
+        `${name} must fetch SHA-pinned helper archive without persisted credentials`
+      );
+    }
 
     const usesMatches = [...yml.matchAll(/^\s+uses:\s+([^\s#]+)/gm)].map((m) => m[1]);
     assert.ok(usesMatches.length > 0, `${name} must use at least one action`);

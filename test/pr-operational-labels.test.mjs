@@ -304,10 +304,10 @@ test('pr-operational-labels-reusable.yml enforces storm-safe concurrency, SHA pi
   assert.doesNotMatch(yml, /queue:\s*max/);
   assert.doesNotMatch(yml, /secrets:\s*inherit/);
   assert.match(yml, /timeout-minutes:/);
-  assert.match(yml, /actions\/checkout@[0-9a-f]{40}/);
+  assert.doesNotMatch(yml, /actions\/checkout@/);
   assert.match(yml, /actions\/setup-node@[0-9a-f]{40}/);
-  assert.match(yml, /persist-credentials:\s*false/);
-  assert.match(yml, /repository:\s*littledog-inds\/\.github/);
+  assert.match(yml, /\$\{GITHUB_SERVER_URL%\/\}\/littledog-inds\/\.github\/archive\/\$\{HELPER_REF\}\.tar\.gz/);
+  assert.match(yml, /--no-same-owner --no-same-permissions/);
   assert.match(yml, /Omit `CodeQL - Code Quality`/);
   assert.match(yml, /Omit `auto_merge_enabled`/);
   assert.match(yml, /inputs\.mode == 'push' && 'push' \|\| 'sweep'/);

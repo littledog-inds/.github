@@ -879,20 +879,21 @@ describe('milestone-rebalance: CLI, dual-backend LLM, and GitHub orchestration',
 });
 
 describe('milestone-rebalance-reusable.yml security invariants', () => {
-  it('enforces SHA pinning, least privilege, safe sparse checkout, and zero secrets: inherit', () => {
+  it('enforces SHA pinning, least privilege, safe Contents API budget fetch, and zero secrets: inherit', () => {
     const yml = fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', 'milestone-rebalance-reusable.yml'), 'utf8');
     assert.match(yml, /^permissions:\s*\{\}/m);
     assert.match(yml, /contents:\s*read/);
     assert.match(yml, /issues:\s*write/);
     assert.match(yml, /pull-requests:\s*read/);
     assert.match(yml, /models:\s*read/);
-    assert.match(yml, /ref:\s*\$\{\{\s*steps\.pin\.outputs\.base_target\s*\}\}/);
+    assert.match(yml, /BASE_TARGET:\s*\$\{\{\s*steps\.pin\.outputs\.base_target\s*\}\}/);
+    assert.match(yml, /\$\{GITHUB_API_URL\}\/repos\/\$\{REPO\}\/git\/ref\/heads\/\$\{BASE_TARGET\}/);
+    assert.match(yml, /\$\{GITHUB_SERVER_URL%\/\}\/littledog-inds\/\.github\/archive\/\$\{HELPER_REF\}\.tar\.gz/);
+    assert.match(yml, /--no-same-owner --no-same-permissions/);
+    assert.doesNotMatch(yml, /actions\/checkout@/);
     assert.doesNotMatch(yml, /write-all/);
     assert.doesNotMatch(yml, /secrets:\s*inherit/);
-    assert.match(yml, /actions\/checkout@[0-9a-f]{40}/);
     assert.match(yml, /actions\/setup-node@[0-9a-f]{40}/);
-    assert.match(yml, /persist-credentials:\s*false/);
-    assert.match(yml, /sparse-checkout:/);
     assert.match(yml, /timeout-minutes:\s*\d+/);
     assert.match(yml, /cancel-in-progress:\s*false/);
   });
