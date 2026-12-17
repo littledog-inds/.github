@@ -38,7 +38,6 @@ const JEV_MODEL_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const JEV_MODES = new Set(['off', 'shadow', 'primary']);
 const MAX_JEV_REQUEST_BYTES = 96 * 1024;
 const MAX_JEV_RESPONSE_BYTES = 64 * 1024;
-const MAX_JEV_AREA_QUESTIONS = 20;
 const JEV_SECRET_REDACTION_PATTERNS = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b/g,
@@ -969,9 +968,7 @@ export function buildJevTriageRequest({
   const safeModel = validateJevModelId(model);
   const extraTokens = apiKey ? [apiKey] : [];
   const typeLabels = [...new Set((repoLabels || []).filter((l) => typeof l === 'string' && l.startsWith('type: ')))].sort();
-  const areaLabels = [...new Set((repoLabels || []).filter((l) => typeof l === 'string' && l.startsWith('area: ')))]
-    .sort()
-    .slice(0, MAX_JEV_AREA_QUESTIONS);
+  const areaLabels = [...new Set((repoLabels || []).filter((l) => typeof l === 'string' && l.startsWith('area: ')))].sort();
 
   const questions = {};
   if (typeLabels.length >= 2) {
@@ -1117,7 +1114,7 @@ function parseScoreAnswer(answer, name) {
   return {
     value: levelIdx + 1,
     rawScore: answer.score,
-    confidence: roundCalibrated(selectedProb),
+    confidence: selectedProb,
   };
 }
 
@@ -1172,18 +1169,16 @@ export function parseJevTriageResponse(
       throw new Error('Jev choice answer for "type" missing valid probability/confidence');
     }
     type = chosen.startsWith('type: ') && labelSet.has(chosen) ? chosen : '';
-    typeConfidence = roundCalibrated(rawProb);
-    dimensions.type = typeConfidence;
+    typeConfidence = rawProb;
+    dimensions.type = roundCalibrated(typeConfidence);
 
     const hasTypeAns = answers.has_type;
-    if (hasTypeAns !== undefined) {
-      if (!hasTypeAns || hasTypeAns.type !== 'noul' || !isValidProbability(hasTypeAns.noul)) {
-        throw new Error('Invalid Jev noul answer for "has_type"');
-      }
-      dimensions.hasType = roundCalibrated(hasTypeAns.noul);
-      if (hasTypeAns.noul < confidenceThreshold) {
-        typeBorderline = true;
-      }
+    if (!hasTypeAns || hasTypeAns.type !== 'noul' || !isValidProbability(hasTypeAns.noul)) {
+      throw new Error('Invalid Jev noul answer for "has_type"');
+    }
+    dimensions.hasType = roundCalibrated(hasTypeAns.noul);
+    if (hasTypeAns.noul < confidenceThreshold) {
+      typeBorderline = true;
     }
     if (!type) {
       typeBorderline = true;
@@ -1194,8 +1189,8 @@ export function parseJevTriageResponse(
       throw new Error('Invalid Jev noul answer for "type_single"');
     }
     type = singleAns.noul >= confidenceThreshold ? resolvedTypeLabels[0] : '';
-    typeConfidence = roundCalibrated(Math.max(singleAns.noul, 1 - singleAns.noul));
-    dimensions.type = typeConfidence;
+    typeConfidence = Math.max(singleAns.noul, 1 - singleAns.noul);
+    dimensions.type = roundCalibrated(typeConfidence);
     if (singleAns.noul > borderlineLow && singleAns.noul < confidenceThreshold) {
       typeBorderline = true;
     }
@@ -1204,9 +1199,9 @@ export function parseJevTriageResponse(
   const impactParsed = parseScoreAnswer(answers.impact, 'impact');
   const confidenceParsed = parseScoreAnswer(answers.confidence, 'confidence');
   const easeParsed = parseScoreAnswer(answers.ease, 'ease');
-  dimensions.impact = impactParsed.confidence;
-  dimensions.confidence = confidenceParsed.confidence;
-  dimensions.ease = easeParsed.confidence;
+  dimensions.impact = roundCalibrated(impactParsed.confidence);
+  dimensions.confidence = roundCalibrated(confidenceParsed.confidence);
+  dimensions.ease = roundCalibrated(easeParsed.confidence);
 
   const p0Ans = answers.is_p0;
   if (!p0Ans || p0Ans.type !== 'noul' || !isValidProbability(p0Ans.noul)) {
@@ -1214,8 +1209,8 @@ export function parseJevTriageResponse(
   }
   const isP0Borderline = p0Ans.noul > borderlineLow && p0Ans.noul < confidenceThreshold;
   const isP0 = p0Ans.noul >= confidenceThreshold;
-  const isP0Certainty = roundCalibrated(isP0 ? p0Ans.noul : p0Ans.noul <= borderlineLow ? 1 - p0Ans.noul : Math.max(p0Ans.noul, 1 - p0Ans.noul));
-  dimensions.isP0 = isP0Certainty;
+  const isP0Certainty = isP0 ? p0Ans.noul : p0Ans.noul <= borderlineLow ? 1 - p0Ans.noul : Math.max(p0Ans.noul, 1 - p0Ans.noul);
+  dimensions.isP0 = roundCalibrated(isP0Certainty);
 
   const matchedAreas = [];
   for (const entry of Array.isArray(areaMap) ? areaMap : []) {
@@ -1253,21 +1248,22 @@ export function parseJevTriageResponse(
     easeParsed.confidence,
     isP0Certainty,
   ];
-  if (typeof dimensions.hasType === 'number') {
-    coreConfidences.push(dimensions.hasType);
+  if (resolvedTypeLabels.length >= 2) {
+    coreConfidences.push(answers.has_type.noul);
   }
-  const calibratedConfidence = roundCalibrated(Math.min(...coreConfidences));
+  const rawMinConfidence = Math.min(...coreConfidences);
+  const calibratedConfidence = roundCalibrated(rawMinConfidence);
   const isBorderline =
     typeBorderline ||
     isP0Borderline ||
-    (calibratedConfidence >= borderlineLow && calibratedConfidence < confidenceThreshold);
-  const accepted = !typeBorderline && !isP0Borderline && calibratedConfidence >= confidenceThreshold;
+    (rawMinConfidence >= borderlineLow && rawMinConfidence < confidenceThreshold);
+  const accepted = !typeBorderline && !isP0Borderline && rawMinConfidence >= confidenceThreshold;
 
   let rejectionReason = null;
   if (!accepted) {
     if (typeBorderline && !type) rejectionReason = 'unmatched-type';
     else if (isP0Borderline) rejectionReason = `borderline-is_p0 (${roundCalibrated(p0Ans.noul)})`;
-    else if (calibratedConfidence < borderlineLow) rejectionReason = `low-confidence (${calibratedConfidence})`;
+    else if (rawMinConfidence < borderlineLow) rejectionReason = `low-confidence (${calibratedConfidence})`;
     else rejectionReason = `borderline-confidence (${calibratedConfidence} < ${confidenceThreshold})`;
   }
 
@@ -1503,6 +1499,7 @@ async function triageSingleIssue({
     if (!typesafeApiKey) {
       return { ok: false, reason: 'missing TYPESAFE_API_KEY', latencyMs: 0 };
     }
+    const startedAt = Date.now();
     try {
       const jevReq = buildJevTriageRequest({
         repo,
@@ -1521,7 +1518,7 @@ async function triageSingleIssue({
       });
       return { ok: true, parsed, jevReq, latencyMs };
     } catch (err) {
-      return { ok: false, reason: err?.message || String(err), latencyMs: 0 };
+      return { ok: false, reason: err?.message || String(err), latencyMs: Math.max(0, Date.now() - startedAt) };
     }
   };
 

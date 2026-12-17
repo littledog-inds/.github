@@ -1185,15 +1185,23 @@ test('parseJevTriageResponse accepts high-confidence answers, preserves determin
   assert.equal(highBug.triage.priorityFloorReason, 'bug-default');
   assert.equal(highBug.triage.effort, 'effort: XL');
 
-  // Borderline score (0.3-0.75) -> rejected for GitHub Models fallback
+  // Borderline score (0.3-0.75) -> rejected for GitHub Models fallback (including unrounded 0.7496 < 0.75)
   const borderlineScore = parseJevTriageResponse(
-    makeJevAnswers({ easeProb: 0.52, areaMap: req.areaMap }),
+    makeJevAnswers({ easeProb: 0.7496, areaMap: req.areaMap }),
     REPO_LABELS,
     { typeLabels: req.typeLabels, areaMap: req.areaMap }
   );
   assert.equal(borderlineScore.accepted, false);
   assert.equal(borderlineScore.isBorderline, true);
   assert.match(borderlineScore.rejectionReason, /borderline-confidence/);
+
+  // Missing required has_type answer on multi-type repo throws so primary falls back cleanly
+  const missingHasType = makeJevAnswers({ areaMap: req.areaMap });
+  delete missingHasType.answers.has_type;
+  assert.throws(
+    () => parseJevTriageResponse(missingHasType, REPO_LABELS, { typeLabels: req.typeLabels, areaMap: req.areaMap }),
+    /Invalid Jev noul answer for "has_type"/
+  );
 
   // Borderline is_p0 noul (0.3-0.75) -> rejected for GitHub Models fallback
   const borderlineP0 = parseJevTriageResponse(
