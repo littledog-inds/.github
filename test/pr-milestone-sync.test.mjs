@@ -216,11 +216,10 @@ test('pr-milestone-sync-reusable.yml enforces SHA pinning, least-privilege permi
   assert.doesNotMatch(yml, /secrets:\s*inherit/);
   assert.match(yml, /timeout-minutes:\s*\d+/);
   assert.match(yml, /cancel-in-progress:\s*true/);
-  assert.match(yml, /repository:\s*littledog-inds\/\.github/);
-  assert.match(yml, /actions\/checkout@[0-9a-f]{40}/);
+  assert.match(yml, /\$\{GITHUB_SERVER_URL%\/\}\/littledog-inds\/\.github\/archive\/\$\{HELPER_REF\}\.tar\.gz/);
+  assert.match(yml, /--no-same-owner --no-same-permissions/);
   assert.match(yml, /actions\/setup-node@[0-9a-f]{40}/);
-  assert.match(yml, /persist-credentials:\s*false/);
   const jobsSection = yml.slice(yml.indexOf('\njobs:'));
   assert.doesNotMatch(jobsSection, /github\.event\.pull_request\.head/);
-  assert.equal((jobsSection.match(/actions\/checkout@/g) || []).length, 1);
+  assert.doesNotMatch(jobsSection, /actions\/checkout@/);
 });

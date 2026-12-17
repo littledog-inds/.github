@@ -140,24 +140,82 @@ jobs:
             printf 'base_target=%s\n' "$DEFAULT_BRANCH"
           } >> "$GITHUB_OUTPUT"
 
-      # Security invariant: sparse-checkout ONLY the budget JSON from caller default branch (never PR code).
-      - name: Checkout caller milestone budget config
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ steps.pin.outputs.base_target }}
-          fetch-depth: 1
-          persist-credentials: false
-          sparse-checkout: ${{ steps.pin.outputs.budget_path }}
-          sparse-checkout-cone-mode: false
+      # Security invariant: fetch ONLY the single budget JSON from caller default branch via GitHub Contents API (never checks out PR code).
+      - name: Fetch caller milestone budget config
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          REPO: ${{ github.repository }}
+          BUDGET_PATH: ${{ steps.pin.outputs.budget_path }}
+          BASE_TARGET: ${{ steps.pin.outputs.base_target }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$BUDGET_PATH" =~ ^[A-Za-z0-9._/-]{1,128}$ || "$BUDGET_PATH" == /* || "$BUDGET_PATH" == *".."* ]]; then
+            echo "budget_path must be a safe repository-relative path" >&2
+            exit 1
+          fi
+          if [[ -n "$BASE_TARGET" && ( ! "$BASE_TARGET" =~ ^[A-Za-z0-9._/-]{1,128}$ || "$BASE_TARGET" == *".."* ) ]]; then
+            echo "base_target must be a valid branch name" >&2
+            exit 1
+          fi
+          out="${GITHUB_WORKSPACE}/${BUDGET_PATH}"
+          mkdir -p "$(dirname "$out")"
+          url="${GITHUB_API_URL}/repos/${REPO}/contents/${BUDGET_PATH}"
+          if [ -n "$BASE_TARGET" ]; then
+            ref_json="${RUNNER_TEMP}/base-ref.json"
+            ref_code="$(curl -sS --globoff --proto '=https' --tlsv1.2 -o "$ref_json" -w '%{http_code}' \
+              -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "${GITHUB_API_URL}/repos/${REPO}/git/ref/heads/${BASE_TARGET}")"
+            if [ "$ref_code" != "200" ]; then
+              rm -f "$ref_json"
+              echo "Configured default_branch '${BASE_TARGET}' could not be resolved via git/ref/heads (HTTP ${ref_code}); aborting." >&2
+              exit 1
+            fi
+            resolved_sha="$(jq -r 'if type == "object" and (.ref == ("refs/heads/" + $branch)) then (.object.sha // empty) else empty end' --arg branch "$BASE_TARGET" "$ref_json")"
+            rm -f "$ref_json"
+            if [[ ! "$resolved_sha" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Configured default_branch '${BASE_TARGET}' did not resolve to an exact head commit SHA; aborting." >&2
+              exit 1
+            fi
+            url="${url}?ref=${resolved_sha}"
+          fi
+          http_code="$(curl -sS --globoff --proto '=https' --tlsv1.2 -o "$out" -w '%{http_code}' \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github.raw+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "$url")"
+          if [ "$http_code" = "404" ]; then
+            rm -f "$out"
+            echo "Budget config ${BUDGET_PATH} not found on ${BASE_TARGET:-default branch} (404); using defaults."
+          elif [ "$http_code" != "200" ]; then
+            rm -f "$out"
+            echo "Failed to fetch ${BUDGET_PATH} (HTTP ${http_code})" >&2
+            exit 1
+          fi
 
-      - name: Checkout shared milestone rebalancer helper at pinned commit SHA
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: littledog-inds/.github
-          ref: ${{ steps.pin.outputs.rev }}
-          path: .rebalance-kit
-          fetch-depth: 1
-          persist-credentials: false
+      - name: Fetch shared milestone rebalancer helper at pinned commit SHA
+        shell: bash
+        env:
+          HELPER_REF: ${{ steps.pin.outputs.rev }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$HELPER_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "helper_ref must be a full 40-character lowercase commit SHA" >&2
+            exit 1
+          fi
+          kit="${GITHUB_WORKSPACE}/.rebalance-kit"
+          archive="${RUNNER_TEMP}/rebalance-kit-${HELPER_REF}.tar.gz"
+          rm -rf "$kit"
+          mkdir -p "$kit"
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            "${GITHUB_SERVER_URL%/}/littledog-inds/.github/archive/${HELPER_REF}.tar.gz" \
+            -o "$archive"
+          tar -xzf "$archive" --strip-components=1 --no-same-owner --no-same-permissions -C "$kit"
+          rm -f "$archive"
 
       - name: Setup Node.js 24
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0

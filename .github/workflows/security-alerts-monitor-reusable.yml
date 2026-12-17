@@ -64,14 +64,26 @@ jobs:
           fi
           printf 'rev=%s\n' "$HELPER_REF" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout shared security monitor helper at pinned commit SHA
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: littledog-inds/.github
-          ref: ${{ steps.pin.outputs.rev }}
-          path: .security-monitor-kit
-          fetch-depth: 1
-          persist-credentials: false
+      - name: Fetch shared security monitor helper at pinned commit SHA
+        shell: bash
+        env:
+          HELPER_REF: ${{ steps.pin.outputs.rev }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$HELPER_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "helper_ref must be a full 40-character lowercase commit SHA" >&2
+            exit 1
+          fi
+          kit="${GITHUB_WORKSPACE}/.security-monitor-kit"
+          archive="${RUNNER_TEMP}/security-monitor-kit-${HELPER_REF}.tar.gz"
+          rm -rf "$kit"
+          mkdir -p "$kit"
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            "${GITHUB_SERVER_URL%/}/littledog-inds/.github/archive/${HELPER_REF}.tar.gz" \
+            -o "$archive"
+          tar -xzf "$archive" --strip-components=1 --no-same-owner --no-same-permissions -C "$kit"
+          rm -f "$archive"
 
       - name: Setup Node.js 24
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
