@@ -68,7 +68,7 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Validate inputs and pinned helper commit SHA
-        id: ref
+        id: pin
         shell: bash
         env:
           HELPER_REF: ${{ inputs.helper_ref }}
@@ -117,7 +117,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: littledog-inds/.github
-          ref: ${{ steps.ref.outputs.rev }}
+          ref: ${{ steps.pin.outputs.rev }}
           path: .triage-kit
           fetch-depth: 1
           persist-credentials: false
@@ -153,12 +153,12 @@ jobs:
       group: reusable-ai-triage-${{ github.repository }}-sweep
       cancel-in-progress: false
     outputs:
-      rev: ${{ steps.ref.outputs.rev }}
+      rev: ${{ steps.pin.outputs.rev }}
       issues: ${{ steps.discover.outputs.issues }}
       has_issues: ${{ steps.discover.outputs.has_issues }}
     steps:
       - name: Validate sweep inputs and pinned helper commit SHA
-        id: ref
+        id: pin
         shell: bash
         env:
           HELPER_REF: ${{ inputs.helper_ref }}
@@ -197,7 +197,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: littledog-inds/.github
-          ref: ${{ steps.ref.outputs.rev }}
+          ref: ${{ steps.pin.outputs.rev }}
           path: .triage-kit
           fetch-depth: 1
           persist-credentials: false
