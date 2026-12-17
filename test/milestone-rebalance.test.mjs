@@ -886,7 +886,7 @@ describe('milestone-rebalance-reusable.yml security invariants', () => {
     assert.match(yml, /issues:\s*write/);
     assert.match(yml, /pull-requests:\s*read/);
     assert.match(yml, /models:\s*read/);
-    assert.match(yml, /ref:\s*\$\{\{\s*steps\.ref\.outputs\.default_branch\s*\}\}/);
+    assert.match(yml, /ref:\s*\$\{\{\s*steps\.pin\.outputs\.base_target\s*\}\}/);
     assert.doesNotMatch(yml, /write-all/);
     assert.doesNotMatch(yml, /secrets:\s*inherit/);
     assert.match(yml, /actions\/checkout@[0-9a-f]{40}/);

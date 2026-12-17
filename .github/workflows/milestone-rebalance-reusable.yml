@@ -85,7 +85,7 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Validate inputs and pinned helper commit SHA
-        id: ref
+        id: pin
         shell: bash
         env:
           HELPER_REF: ${{ inputs.helper_ref }}
@@ -137,24 +137,24 @@ jobs:
           {
             printf 'rev=%s\n' "$HELPER_REF"
             printf 'budget_path=%s\n' "$BUDGET_PATH"
-            printf 'default_branch=%s\n' "$DEFAULT_BRANCH"
+            printf 'base_target=%s\n' "$DEFAULT_BRANCH"
           } >> "$GITHUB_OUTPUT"
 
       # Security invariant: sparse-checkout ONLY the budget JSON from caller default branch (never PR code).
       - name: Checkout caller milestone budget config
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ steps.ref.outputs.default_branch }}
+          ref: ${{ steps.pin.outputs.base_target }}
           fetch-depth: 1
           persist-credentials: false
-          sparse-checkout: ${{ steps.ref.outputs.budget_path }}
+          sparse-checkout: ${{ steps.pin.outputs.budget_path }}
           sparse-checkout-cone-mode: false
 
       - name: Checkout shared milestone rebalancer helper at pinned commit SHA
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: littledog-inds/.github
-          ref: ${{ steps.ref.outputs.rev }}
+          ref: ${{ steps.pin.outputs.rev }}
           path: .rebalance-kit
           fetch-depth: 1
           persist-credentials: false
@@ -179,7 +179,7 @@ jobs:
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
           ISSUE_NUMBER: ${{ inputs.issue_number }}
           COMMENT_ID: ${{ inputs.comment_id }}
-          BUDGET_PATH: ${{ steps.ref.outputs.budget_path }}
+          BUDGET_PATH: ${{ steps.pin.outputs.budget_path }}
           TRUSTED_LOGINS: ${{ inputs.trusted_logins }}
         run: |
           set -euo pipefail

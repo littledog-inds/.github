@@ -35,7 +35,7 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Validate pinned helper commit SHA
-        id: ref
+        id: pin
         shell: bash
         env:
           HELPER_REF: ${{ inputs.helper_ref }}
@@ -51,7 +51,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: littledog-inds/.github
-          ref: ${{ steps.ref.outputs.rev }}
+          ref: ${{ steps.pin.outputs.rev }}
           path: hygiene-kit
           persist-credentials: false
 
