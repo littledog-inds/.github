@@ -253,6 +253,8 @@ jobs:
       model: 'openai/gpt-4.1-mini'
       trigger_mode: ${{ github.event_name == 'issues' && 'opened' || 'command' }}
       comment_id: ${{ format('{0}', github.event.comment.id || '') }}
+    secrets:
+      typesafe_api_key: ${{ secrets.TYPESAFE_API_KEY }}
 
   sweep:
     permissions:
@@ -268,6 +270,8 @@ jobs:
       model: 'openai/gpt-4.1-mini'
       trigger_mode: 'sweep'
       max_sweep_issues: '5'
+    secrets:
+      typesafe_api_key: ${{ secrets.TYPESAFE_API_KEY }}
 '@
 
   $prMilestoneSyncTemplate = @'

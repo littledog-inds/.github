@@ -37,6 +37,20 @@ on:
         required: false
         type: string
         default: '5'
+      jev_mode:
+        description: Optional TypeSafe Jev mode ('off', 'shadow', or 'primary')
+        required: false
+        type: string
+        default: 'off'
+      jev_model:
+        description: TypeSafe Jev model ID when jev_mode is 'shadow' or 'primary'
+        required: false
+        type: string
+        default: 'jev-1.14.0'
+    secrets:
+      typesafe_api_key:
+        description: Optional TypeSafe Jev API key for shadow or primary issue triage
+        required: false
 
 permissions: {}
 
@@ -60,6 +74,8 @@ jobs:
           HELPER_REF: ${{ inputs.helper_ref }}
           TRIGGER_MODE: ${{ inputs.trigger_mode }}
           ISSUE_NUMBER: ${{ inputs.issue_number }}
+          JEV_MODE: ${{ inputs.jev_mode }}
+          JEV_MODEL: ${{ inputs.jev_model }}
         run: |
           set -euo pipefail
           if [[ ! "$HELPER_REF" =~ ^[0-9a-f]{40}$ ]]; then
@@ -78,6 +94,17 @@ jobs:
               exit 1
               ;;
           esac
+          case "$JEV_MODE" in
+            off|shadow|primary) ;;
+            *)
+              echo "jev_mode must be 'off', 'shadow', or 'primary'" >&2
+              exit 1
+              ;;
+          esac
+          if [[ ! "$JEV_MODEL" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ || "$JEV_MODEL" == *".."* ]]; then
+            echo "jev_model must be a valid TypeSafe model ID" >&2
+            exit 1
+          fi
           printf 'rev=%s\n' "$HELPER_REF" >> "$GITHUB_OUTPUT"
 
       - name: Checkout caller repository
@@ -104,9 +131,12 @@ jobs:
       - name: Run GitHub Models AI triage
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          TYPESAFE_API_KEY: ${{ secrets.typesafe_api_key }}
           REPO: ${{ github.repository }}
           ISSUE_NUMBER: ${{ inputs.issue_number }}
           MODEL: ${{ inputs.model }}
+          AI_TRIAGE_JEV_MODE: ${{ inputs.jev_mode }}
+          JEV_MODEL: ${{ inputs.jev_model }}
           TRIGGER_MODE: ${{ inputs.trigger_mode }}
           COMMENT_ID: ${{ inputs.comment_id }}
           TRUSTED_LOGINS: ${{ inputs.trusted_logins }}
@@ -134,6 +164,8 @@ jobs:
           HELPER_REF: ${{ inputs.helper_ref }}
           ISSUE_NUMBER: ${{ inputs.issue_number }}
           MAX_SWEEP_ISSUES: ${{ inputs.max_sweep_issues }}
+          JEV_MODE: ${{ inputs.jev_mode }}
+          JEV_MODEL: ${{ inputs.jev_model }}
         run: |
           set -euo pipefail
           if [[ ! "$HELPER_REF" =~ ^[0-9a-f]{40}$ ]]; then
@@ -146,6 +178,17 @@ jobs:
           fi
           if [[ -n "$MAX_SWEEP_ISSUES" && ! "$MAX_SWEEP_ISSUES" =~ ^[0-9]+$ ]]; then
             echo "max_sweep_issues must be a non-negative integer" >&2
+            exit 1
+          fi
+          case "$JEV_MODE" in
+            off|shadow|primary) ;;
+            *)
+              echo "jev_mode must be 'off', 'shadow', or 'primary'" >&2
+              exit 1
+              ;;
+          esac
+          if [[ ! "$JEV_MODEL" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ || "$JEV_MODEL" == *".."* ]]; then
+            echo "jev_model must be a valid TypeSafe model ID" >&2
             exit 1
           fi
           printf 'rev=%s\n' "$HELPER_REF" >> "$GITHUB_OUTPUT"
@@ -220,9 +263,12 @@ jobs:
       - name: Run GitHub Models AI triage for swept issue
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          TYPESAFE_API_KEY: ${{ secrets.typesafe_api_key }}
           REPO: ${{ github.repository }}
           ISSUE_NUMBER: ${{ matrix.issue_number }}
           MODEL: ${{ inputs.model }}
+          AI_TRIAGE_JEV_MODE: ${{ inputs.jev_mode }}
+          JEV_MODEL: ${{ inputs.jev_model }}
           TRIGGER_MODE: sweep
           TRUSTED_LOGINS: ${{ inputs.trusted_logins }}
           REPO_DIR: ${{ github.workspace }}
