@@ -14,3 +14,4 @@ Thanks for contributing!
 - Keep diffs scoped to one issue or cohesive milestone batch.
 - Add or update tests covering new behavior and edge cases.
 - Ensure all required CI checks (`CI Gate`, CodeQL, dependency & secret scans) pass cleanly.
+- Where a repository has set it up, a pull request that changes only text (Markdown, `LICENSE`, `COPYING`, `NOTICE`, pictures in `docs/`) skips the slow checks; one changed file of any other kind runs them all.

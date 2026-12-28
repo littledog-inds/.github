@@ -1,0 +1,93 @@
+name: Reusable Text-Only Change Classifier
+
+# For slow jobs that run in GitHub Actions: call it as the first job, skip the slow jobs when
+# `docs_only` is 'true', and let one gate job report the result. Do not use top-level `paths:`
+# filters for that: a required check of a workflow that never starts stays pending for ever.
+
+on:
+  workflow_call:
+    inputs:
+      helper_ref:
+        description: Immutable 40-char commit SHA of littledog-inds/.github to fetch scripts/text-only-changes.mjs from
+        required: true
+        type: string
+      extra_text_files:
+        description: More files that count as text, one exact path per line, without wildcards; dot folders and code folders stay code
+        required: false
+        type: string
+        default: ''
+      code_files:
+        description: Text files that count as code, for example because tests read them, one path per line ('**' matches any depth)
+        required: false
+        type: string
+        default: ''
+      base_branch:
+        description: Only changes that merge into this branch can be text-only (defaults to the default branch)
+        required: false
+        type: string
+        default: ''
+    outputs:
+      docs_only:
+        description: "'true' when every changed file is text, otherwise 'false'; empty only when the job itself broke"
+        value: ${{ jobs.classify.outputs.docs_only }}
+      reason:
+        description: One line that says why, without file names
+        value: ${{ jobs.classify.outputs.reason }}
+
+permissions: {}
+
+jobs:
+  classify:
+    name: Classify changed files
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    # No concurrency group: this job is part of the caller's run, and the caller cancels that run.
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+      reason: ${{ steps.classify.outputs.reason }}
+    steps:
+      # Security invariant: NEVER check out caller or pull request code.
+      - name: Fetch shared classifier at pinned commit SHA
+        shell: bash
+        env:
+          HELPER_REF: ${{ inputs.helper_ref }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$HELPER_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "helper_ref must be a full 40-character lowercase commit SHA of littledog-inds/.github" >&2
+            exit 1
+          fi
+          kit="${GITHUB_WORKSPACE}/.text-only-kit"
+          archive="${RUNNER_TEMP}/text-only-kit-${HELPER_REF}.tar.gz"
+          rm -rf "$kit"
+          mkdir -p "$kit"
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            "${GITHUB_SERVER_URL%/}/littledog-inds/.github/archive/${HELPER_REF}.tar.gz" \
+            -o "$archive"
+          tar -xzf "$archive" --strip-components=1 --no-same-owner --no-same-permissions -C "$kit"
+          rm -f "$archive"
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Classify changed files
+        id: classify
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          BASE_BRANCH: ${{ inputs.base_branch || github.event.repository.default_branch }}
+          BASE_REF: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref || '' }}
+          BASE_SHA: ${{ github.event.merge_group.base_sha || '' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || '' }}
+          EXTRA_TEXT_FILES: ${{ inputs.extra_text_files }}
+          CODE_FILES: ${{ inputs.code_files }}
+        run: node "${GITHUB_WORKSPACE}/.text-only-kit/scripts/text-only-changes.mjs"
