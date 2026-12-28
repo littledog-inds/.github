@@ -209,7 +209,7 @@ jobs:
 '@
 
   $aiTriageTemplate = @'
-name: AI Issue Triage (GitHub Models)
+name: AI Issue Triage
 
 on:
   issues:
@@ -237,7 +237,6 @@ jobs:
     permissions:
       contents: read
       issues: write
-      models: read
     if: >-
       (github.event_name == 'workflow_dispatch' && inputs.issue_number != '') ||
       (github.event.issue.pull_request == null &&
@@ -250,7 +249,7 @@ jobs:
     with:
       issue_number: ${{ format('{0}', github.event.issue.number || inputs.issue_number) }}
       helper_ref: '__PINNED_SHA__'
-      model: 'openai/gpt-4.1-mini'
+      jev_mode: ${{ vars.AI_TRIAGE_JEV_MODE || 'off' }}
       trigger_mode: ${{ github.event_name == 'issues' && 'opened' || 'command' }}
       comment_id: ${{ format('{0}', github.event.comment.id || '') }}
     secrets:
@@ -260,14 +259,13 @@ jobs:
     permissions:
       contents: read
       issues: write
-      models: read
     if: >-
       github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' && inputs.issue_number == '')
     uses: littledog-inds/.github/.github/workflows/ai-triage-reusable.yml@__PINNED_SHA__ # main
     with:
       helper_ref: '__PINNED_SHA__'
-      model: 'openai/gpt-4.1-mini'
+      jev_mode: ${{ vars.AI_TRIAGE_JEV_MODE || 'off' }}
       trigger_mode: 'sweep'
       max_sweep_issues: '5'
     secrets:
@@ -315,12 +313,9 @@ concurrency:
 jobs:
   pr-ac-gate:
     permissions:
-      checks: read
       contents: read
       issues: read
       pull-requests: write
-      statuses: read
-      models: read
     uses: littledog-inds/.github/.github/workflows/pr-ac-gate-reusable.yml@__PINNED_SHA__ # main
     with:
       pr_number: ${{ format('{0}', github.event.pull_request.number) }}
@@ -351,7 +346,6 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository
     permissions:
       actions: read
-      checks: read
       issues: write
       pull-requests: read
     uses: littledog-inds/.github/.github/workflows/pr-ac-checkoff-reusable.yml@__PINNED_SHA__ # main

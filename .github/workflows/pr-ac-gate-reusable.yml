@@ -17,7 +17,7 @@ on:
         type: boolean
         default: true
       enforce_ac:
-        description: Fail when any acceptance criterion fails independent evaluation
+        description: Fail when any acceptance criterion fails independent evaluation (needs typesafe_api_key; without it every PR with criteria fails, and so does one with a criterion about CI or tests unless it has the waiver label)
         required: false
         type: boolean
         default: false
@@ -32,13 +32,13 @@ on:
         type: string
         default: 'ac: waived'
       model:
-        description: Fallback GitHub Models model ID when typesafe_api_key is omitted
+        description: Ignored since GitHub Models was retired on 2026-07-30; kept so that callers that still pass it keep starting
         required: false
         type: string
-        default: 'openai/gpt-4.1-mini'
+        default: ''
     secrets:
       typesafe_api_key:
-        description: Optional TypeSafe Jev API key for primary calibrated AC evaluation
+        description: Optional TypeSafe Jev API key; without it criteria are reported as not evaluated
         required: false
 
 permissions: {}
@@ -48,12 +48,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      checks: read
       contents: read
       issues: read
       pull-requests: write
-      statuses: read
-      models: read
     concurrency:
       group: reusable-pr-ac-gate-${{ github.repository }}-${{ inputs.pr_number }}
       cancel-in-progress: true
@@ -102,5 +99,4 @@ jobs:
           ENFORCE_AC: ${{ inputs.enforce_ac }}
           EXEMPT_AUTHORS: ${{ inputs.exempt_authors }}
           WAIVER_LABEL: ${{ inputs.waiver_label }}
-          MODEL: ${{ inputs.model }}
         run: node "${GITHUB_WORKSPACE}/.ac-gate-kit/scripts/pr-lifecycle-ac.mjs"

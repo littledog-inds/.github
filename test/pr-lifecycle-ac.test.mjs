@@ -20,13 +20,10 @@ import {
   redactForInference,
   buildBoundedPrDiff,
   isCiVerificationCriterion,
-  isSelfCheckName,
-  summarizeCiEvidence,
-  fetchCommitCiEvidence,
   sanitizeCellText,
   evaluateWithJev,
-  evaluateWithGitHubModels,
   evaluateCriteria,
+  summarizeAcStatus,
   parseAcGateComment,
   fetchVerifiedBotGateComment,
   verifyTrustedGateWorkflowRun,
@@ -35,6 +32,7 @@ import {
   runGate,
   runCheckoff,
 } from '../scripts/pr-lifecycle-ac.mjs';
+import { buildJevTriageRequest } from '../scripts/ai-triage.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SHA_BASE = '0'.repeat(40);
@@ -47,22 +45,6 @@ function jsonResponse(body, status = 200, headers = {}) {
     status,
     headers: { 'Content-Type': 'application/json', ...headers },
   });
-}
-
-function actionsJobRun(
-  id,
-  name,
-  { status = 'completed', conclusion = 'success', repo = 'littledog-inds/harness-mgr', runId = 100, ...rest } = {}
-) {
-  return {
-    id,
-    name,
-    status,
-    conclusion,
-    app: { slug: 'github-actions' },
-    html_url: `https://github.com/${repo}/actions/runs/${runId}/job/${id}`,
-    ...rest,
-  };
 }
 
 function trustedRunPayload(repo, prNumber, headSha) {
@@ -312,6 +294,12 @@ test('applyVerifiedCheckoffs uses unambiguous SHA-256 hashes, rejects duplicates
 });
 
 test('redactForInference and buildBoundedPrDiff scrub paths and credentials in diffs AND filenames', () => {
+  // A diff hunk can show only one end of a private-key block
+  const [begin, end] = ['BEGIN', 'END'].map((word) => `-----${word} PRIVATE KEY-----`);
+  assert.equal(redactForInference(`+a\n+${begin}\n+keymaterial\n`), '+a\n+[REDACTED]');
+  assert.equal(redactForInference(` keymaterial\n ${end}\n+b`), '[REDACTED]\n+b');
+  assert.equal(redactForInference(`+a\n${begin}\nx\n${end}\n+b`), '+a\n[REDACTED]\n+b');
+
   const fakeGhPat = 'ghp_' + 'AbCdEfGhIjKlMnOpQrStUvWxYz012345';
   const fakeAws = 'AKIA' + '1234567890ABCDEF';
   const files = [
@@ -364,11 +352,11 @@ test('redactForInference and buildBoundedPrDiff scrub paths and credentials in d
   assert.equal(sanitizeCellText(`"client_secret": "plainUnprefixedSecretValue12345"`).includes('plainUnprefixedSecretValue12345'), false);
 });
 
-test('evaluateCriteria handles Jev primary, GitHub Models fallback, boolean confidence & duplicate ID rejection, overflow (>25), and >1000-char criteria', async () => {
+test('evaluateCriteria handles Jev answers, a missing or broken evaluator, overflow (>25), and >1000-char criteria', async () => {
   const criteria = [
     { issue: 10, text: 'Adds new CLI flag' },
     { issue: 10, text: 'Updates documentation' },
-    { issue: 10, text: 'Duplicate row test' },
+    { issue: 10, text: 'Hides duplicate rows' },
     { issue: 10, text: 'L'.repeat(1050) },
   ];
 
@@ -390,7 +378,6 @@ test('evaluateCriteria handles Jev primary, GitHub Models fallback, boolean conf
     changedFiles: ['src/cli.js'],
     changedTests: ['test/cli.test.js'],
     typesafeApiKey: 'ts-key-123456',
-    githubToken: 'gh-tok',
     fetchImpl: jevFetch,
   });
   assert.equal(jevOut.evaluator, 'jev');
@@ -400,42 +387,33 @@ test('evaluateCriteria handles Jev primary, GitHub Models fallback, boolean conf
   assert.equal(jevOut.results[2].verdict, 'PASS');
   assert.equal(jevOut.results[3].verdict, 'UNVERIFIED');
 
-  // GitHub Models: boolean confidence `true` and duplicate IDs MUST be marked UNVERIFIED
-  const fallbackFetch = async (url) => {
-    if (url.includes('typesafe.ai')) return new Response('unavailable', { status: 503 });
-    return jsonResponse({
-      choices: [
-        {
-          message: {
-            content: JSON.stringify({
-              results: [
-                { id: 'ac1', verdict: 'PASS', confidence: 0.88, evidence: 'Added flag in src/cli.js | @everyone <script>' },
-                { id: 'ac2', verdict: 'PASS', confidence: true, evidence: 'coerced bool should fail' },
-                { id: 'ac3', verdict: 'FAIL', confidence: 0.2, evidence: 'first' },
-                { id: 'ac3', verdict: 'PASS', confidence: 0.99, evidence: 'conflicting duplicate' },
-              ],
-            }),
-          },
-        },
-      ],
-    });
-  };
-  const ghOut = await evaluateCriteria({
-    criteria: criteria.slice(0, 3),
-    prTitle: 'feat: add flag',
-    diff: '+flag',
-    changedFiles: ['src/cli.js'],
-    changedTests: [],
-    typesafeApiKey: 'ts-key-123456',
-    githubToken: 'gh-tok',
-    fetchImpl: fallbackFetch,
+  // Without a key, or with a broken evaluator, nothing passes and nothing fails
+  const noKey = await evaluateCriteria({
+    criteria,
+    fetchImpl: async () => assert.fail('must not call anything without a key'),
   });
-  assert.equal(ghOut.evaluator, 'github-models');
-  assert.equal(ghOut.results[0].verdict, 'PASS');
-  assert.equal(ghOut.results[0].evidence.includes('<script>'), false);
-  assert.equal(ghOut.results[0].evidence.includes('@\u200beveryone'), true);
-  assert.equal(ghOut.results[1].verdict, 'UNVERIFIED');
-  assert.equal(ghOut.results[2].verdict, 'UNVERIFIED');
+  const broken = await evaluateCriteria({
+    criteria,
+    typesafeApiKey: 'ts-key-123456',
+    fetchImpl: async (url) => {
+      assert.match(url, /typesafe\.ai/);
+      return new Response('unavailable', { status: 503 });
+    },
+  });
+  for (const [out, reason] of [[noKey, /TypeSafe key is not set up/], [broken, /no usable answer \(Jev API failed \(503\)\)/]]) {
+    assert.equal(out.evaluator, 'unavailable');
+    assert.match(out.fallbackReason, reason);
+    assert.deepEqual(out.results.map((r) => r.verdict), Array(4).fill('UNVERIFIED'));
+    assert.equal(out.results[0].hash, computeCriterionHash(10, 'Adds new CLI flag'));
+  }
+
+  const verdicts = (...list) => list.map((verdict) => ({ verdict }));
+  assert.equal(summarizeAcStatus([], 0), 'NO CRITERIA');
+  assert.equal(summarizeAcStatus(verdicts('PASS', 'PASS'), 2), 'PASS');
+  assert.equal(summarizeAcStatus(verdicts('PASS', 'UNVERIFIED', 'FAIL'), 3), 'FAIL');
+  assert.equal(summarizeAcStatus(verdicts('PASS', 'UNVERIFIED'), 2), 'INCOMPLETE');
+  assert.equal(summarizeAcStatus(verdicts('UNVERIFIED'), 1), 'NOT EVALUATED');
+  assert.equal(summarizeAcStatus([], 2), 'NOT EVALUATED');
 
   // 26 criteria -> 26th explicitly UNVERIFIED
   const many = Array.from({ length: 26 }, (_, i) => ({ issue: 10, text: `Criterion ${i + 1}` }));
@@ -610,8 +588,6 @@ test('runGate end-to-end: validates base/head/closing-ref stability, detects inc
     milestones,
     files,
     comments = [],
-    checkRuns = [],
-    commitStatus = { state: 'pending', statuses: [] },
     jevAnswers,
   }) => {
     let prReads = 0;
@@ -630,12 +606,6 @@ test('runGate end-to-end: validates base/head/closing-ref stability, detects inc
         return jsonResponse({ files });
       }
       if (u.pathname === `/repos/${repo}/pulls/${pr.number}/files`) return jsonResponse(files);
-      if (u.pathname === `/repos/${repo}/commits/${pr.head.sha}/check-runs`) {
-        return jsonResponse({ total_count: checkRuns.length, check_runs: checkRuns });
-      }
-      if (u.pathname === `/repos/${repo}/commits/${pr.head.sha}/status`) {
-        return jsonResponse(commitStatus);
-      }
       if (u.pathname === `/repos/${repo}/issues/${pr.number}/comments` && method === 'GET') {
         return jsonResponse(comments);
       }
@@ -699,6 +669,7 @@ test('runGate end-to-end: validates base/head/closing-ref stability, detects inc
   assert.equal(shadowRes.acPassed, false);
   assert.equal(shadowRes.passed, true);
   assert.equal(postedComments.length, 1);
+  const [shadowComment] = postedComments;
 
   // 2. Retargeted base SHA or edited closing refs mid-run discards stale verdict
   const staleBase = await runGate({
@@ -756,7 +727,97 @@ test('runGate end-to-end: validates base/head/closing-ref stability, detects inc
   assert.equal(incompleteRes.passed, false);
   assert.equal(incompleteRes.results.every((r) => r.verdict === 'UNVERIFIED'), true);
 
-  // 4. Enforced AC passes when waived and updates existing bot comment via PATCH
+  // 4. Without an evaluator the lifecycle still counts, and the criteria are neither passed nor failed
+  const originalLog = console.log;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ac-no-evaluator-'));
+  const prevSummary = process.env.GITHUB_STEP_SUMMARY;
+  const runWithoutKey = async ({ issue = issue100, pr = pr2, ...options }) => {
+    const logs = [];
+    const reads = [];
+    const fakeFetch = makeFetch({
+      pr,
+      issues: { 100: issue },
+      jevAnswers: { ac1: { type: 'noul', noul: 0.92 }, ac2: { type: 'noul', noul: 0.92 } },
+      milestones: [{ number: 18, title: 'v2.16.0', state: 'open' }],
+      files: [{ filename: 'a.js', status: 'modified', additions: 1, deletions: 0, patch: '+x' }],
+    });
+    postedComments = [];
+    process.env.GITHUB_STEP_SUMMARY = path.join(tmpDir, `${Math.random()}.md`);
+    console.log = (...args) => logs.push(args.join(' '));
+    try {
+      const result = await runGate({
+        token: 'tok',
+        repo,
+        prNumber: 2,
+        runId: 9001,
+        fetchImpl: (url, init) => {
+          if (/typesafe|\/files|\/compare\//.test(url)) reads.push(url);
+          return fakeFetch(url, init);
+        },
+        ...options,
+      });
+      return { result, logs, reads, comment: postedComments[0], summary: fs.readFileSync(process.env.GITHUB_STEP_SUMMARY, 'utf8') };
+    } finally {
+      console.log = originalLog;
+      if (prevSummary === undefined) delete process.env.GITHUB_STEP_SUMMARY;
+      else process.env.GITHUB_STEP_SUMMARY = prevSummary;
+    }
+  };
+  try {
+    const advisory = await runWithoutKey({});
+    assert.equal(advisory.result.passed, true);
+    assert.equal(advisory.result.acPassed, false);
+    assert.equal(advisory.result.acStatus, 'NOT EVALUATED');
+    assert.match(advisory.summary, /Acceptance Criteria \(shadow\): NOT EVALUATED \(0\/2 passed via unavailable\)/);
+    assert.match(advisory.summary, /Not evaluated because: No evaluator for this PR/);
+    assert.match(advisory.comment, /Criteria not evaluated/);
+    assert.match(advisory.comment, /\*\*UNVERIFIED\*\* \| 0% \| Not evaluated; check by hand/);
+    assert.doesNotMatch(advisory.comment, /\*\*(?:PASS|FAIL)\*\*/);
+    assert.ok(advisory.logs.some((l) => l.startsWith('::notice title=Acceptance criteria not evaluated::')));
+
+    assert.deepEqual(advisory.reads, [], 'without a model nothing needs the diff');
+
+    const untriaged = await runWithoutKey({ issue: { ...issue100, labels: [{ name: 'triage: needed' }] } });
+    assert.equal(untriaged.result.passed, false, 'the lifecycle check needs no evaluator');
+
+    const enforced = await runWithoutKey({ enforceAc: true });
+    assert.equal(enforced.result.passed, false, 'an enforced gate must not pass unread criteria');
+    assert.ok(enforced.logs.some((l) => l.startsWith('::error ') && l.includes('not a verdict on the criteria')));
+
+    // The default issue template under a confident model: the rows about CI and tests stay with a person
+    const template = { ...issue100, body: '## Acceptance Criteria\n- [ ] Lint, CI, and adversarial review pass\n- [ ] Adds workflow' };
+    const withKey = { issue: template, typesafeApiKey: 'ts-key-999999' };
+    const ciAdvisory = await runWithoutKey(withKey);
+    assert.equal(ciAdvisory.result.passed, true);
+    assert.equal(ciAdvisory.result.acStatus, 'INCOMPLETE');
+    assert.match(ciAdvisory.comment, /Lint, CI, and adversarial review pass \| \*\*UNVERIFIED\*\* \| 0% \| About CI or tests: look at the checks/);
+    assert.match(ciAdvisory.summary, /1 criterion row\(s\) about CI or tests are for a person: look at the checks/);
+    assert.equal(ciAdvisory.logs.some((l) => l.startsWith('::')), false, 'an ordinary run needs no annotation');
+    const ciEnforced = await runWithoutKey({ ...withKey, enforceAc: true });
+    assert.equal(ciEnforced.result.passed, false, 'an enforced gate must not pass a criterion that nobody judged');
+    assert.ok(ciEnforced.logs.some((l) => l.startsWith('::error ') && l.includes('look at the checks')));
+    assert.equal(ciAdvisory.reads.length, 2, 'one criterion for the model: the diff and one question');
+    const onlyCi = await runWithoutKey({ ...withKey, issue: { ...issue100, body: '## Acceptance Criteria\n- [ ] npm run build exits 0' } });
+    assert.deepEqual(onlyCi.reads, [], 'no criterion for the model: no diff and no question');
+    assert.equal(onlyCi.result.passed, true);
+    assert.equal(onlyCi.result.acStatus, 'NOT EVALUATED');
+    assert.equal(onlyCi.logs.some((l) => l.startsWith('::')), false);
+    const waived = { ...pr2, labels: [{ name: 'ac: waived' }] };
+    assert.equal((await runWithoutKey({ ...withKey, pr: waived, enforceAc: true })).result.passed, true);
+
+    const fork = { ...pr2, head: { ...pr2.head, repo: { full_name: 'someone/harness-mgr' } } };
+    const fromFork = await runWithoutKey({ pr: fork, typesafeApiKey: 'ts-key-999999' });
+    assert.equal(fromFork.result.acStatus, 'NOT EVALUATED', 'the key must not be used for a fork');
+    assert.deepEqual(fromFork.reads, []);
+
+    const noCriteria = await runWithoutKey({ issue: { ...issue100, body: 'No checklist' }, enforceAc: true });
+    assert.equal(noCriteria.result.passed, true);
+    assert.match(noCriteria.summary, /NO CRITERIA \(0\/0 passed via none\)/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 5. Enforced AC passes when waived and updates existing bot comment via PATCH
   const waivedPass = await runGate({
     token: 'tok',
     repo,
@@ -770,7 +831,7 @@ test('runGate end-to-end: validates base/head/closing-ref stability, detects inc
       issues: { 100: issue100 },
       milestones: [{ number: 18, title: 'v2.16.0', state: 'open' }],
       files: [{ filename: '.github/workflows/pr-ac-gate.yml', status: 'added', additions: 10, deletions: 0, patch: '+name: Gate' }],
-      comments: [{ id: 500, user: { login: 'github-actions[bot]' }, body: postedComments[0] }],
+      comments: [{ id: 500, user: { login: 'github-actions[bot]' }, body: shadowComment }],
       jevAnswers: { ac1: { type: 'noul', noul: 0.92 }, ac2: { type: 'noul', noul: 0.15 } },
     }),
   });
@@ -1050,8 +1111,9 @@ test('reusable workflows maintain least-privilege permissions, SHA pinning, and 
 
   assert.match(gateYml, /^permissions:\s*\{\}/m);
   assert.match(gateYml, /timeout-minutes:\s*\d+/);
-  assert.match(gateYml, /checks:\s*read/);
-  assert.match(gateYml, /statuses:\s*read/);
+  for (const [name, yml] of Object.entries({ gate: gateYml, checkoff: checkoffYml })) {
+    assert.doesNotMatch(yml, /^ {6}(?:checks|statuses):/m, `${name} reads no CI results, so it needs no right for them`);
+  }
   assert.equal(gateYml.includes('secrets: inherit'), false, 'gate workflow must not use secrets: inherit');
 
   assert.match(checkoffYml, /^permissions:\s*\{\}/m);
@@ -1098,7 +1160,7 @@ test('reusable workflows maintain least-privilege permissions, SHA pinning, and 
   }
 });
 
-test('evaluateWithJev, evaluateWithGitHubModels, formatCheckoffWarningComment, and sanitizeCellText cover edge cases', async () => {
+test('evaluateWithJev, formatCheckoffWarningComment, and sanitizeCellText cover edge cases', async () => {
   assert.equal(
     sanitizeCellText('a | b `code` @user [link](https://example.com) <b>hi</b>'),
     'a &#124; b code @\u200buser link hi'
@@ -1115,8 +1177,24 @@ test('evaluateWithJev, evaluateWithGitHubModels, formatCheckoffWarningComment, a
 
   const emptyJev = await evaluateWithJev({ criteria: [], apiKey: 'k' });
   assert.deepEqual(emptyJev.results, []);
-  const emptyGh = await evaluateWithGitHubModels({ criteria: [], token: 't' });
-  assert.deepEqual(emptyGh.results, []);
+
+  const notEvaluated = formatCheckoffWarningComment({
+    prNumber: 9,
+    headSha: SHA_A,
+    notEvaluated: true,
+    unverifiedCriteria: [{ text: 'Adds flag', checked: false, verdict: 'UNVERIFIED' }],
+  });
+  assert.match(notEvaluated, /Nothing evaluated the acceptance criteria on PR #9/);
+  assert.doesNotMatch(notEvaluated, /did not pass/);
+
+  const onlyCi = formatCheckoffWarningComment({
+    prNumber: 9,
+    headSha: SHA_A,
+    unverifiedCriteria: [{ text: 'Integration tests pass', checked: false, verdict: 'UNVERIFIED' }],
+  });
+  assert.match(onlyCi, /No model decides a criterion about CI or tests\. Look at the checks of PR #9/);
+  assert.match(onlyCi, /- Integration tests pass \(UNVERIFIED, look at the checks\)/);
+  assert.doesNotMatch(onlyCi, /did not pass/);
 });
 
 test('runGate writes accurate static step summaries for passing verdicts, enforcement modes, and release-title exemptions', async () => {
@@ -1203,504 +1281,159 @@ test('runGate writes accurate static step summaries for passing verdicts, enforc
   }
 });
 
-test('summarizeCiEvidence and fetchCommitCiEvidence handle passing, failing, pending, self-check exclusion, deduplication, and 403 fallback', async () => {
-  assert.equal(isSelfCheckName('PR Lifecycle & AC Gate'), true);
-  assert.equal(isSelfCheckName('PR Lifecycle & AC Gate / pr-ac-gate'), true);
-  assert.equal(isSelfCheckName('pr-ac-gate / pr-ac-gate'), true);
-  assert.equal(isSelfCheckName('Reusable PR Lifecycle & Independent AC Gate / pr-ac-gate'), true);
-  assert.equal(isSelfCheckName('pr-ac-gate integration tests'), false);
-  assert.equal(isSelfCheckName('Workflow lint (actionlint)'), false);
-  assert.equal(isSelfCheckName('Test scripts'), false);
+const TEMPLATE_CRITERIA = ['Behavior implemented and covered by tests', 'Lint, CI, and adversarial review pass'];
 
-  // 1. All pass + self check excluded + duplicate paginated check-run id deduplicated + commit status merged
-  const allPass = summarizeCiEvidence(
-    [
-      { id: 20, name: 'Test scripts', check_suite: { id: 500 }, app: { id: 1 }, status: 'completed', conclusion: 'success' },
-      { id: 20, name: 'Test scripts', check_suite: { id: 500 }, app: { id: 1 }, status: 'completed', conclusion: 'success' },
-      { id: 21, name: 'Workflow lint (actionlint)', check_suite: { id: 500 }, status: 'completed', conclusion: 'success' },
-      { id: 22, name: 'Workflow security analysis (zizmor)', check_suite: { id: 500 }, status: 'completed', conclusion: 'success' },
-      { id: 23, name: 'PR Lifecycle & AC Gate / pr-ac-gate', check_suite: { id: 501 }, status: 'in_progress', conclusion: null },
-      { id: 24, name: 'optional-docs-job', check_suite: { id: 500 }, status: 'completed', conclusion: 'skipped' },
-    ],
-    {
-      state: 'success',
-      statuses: [{ context: 'ci/lint', state: 'success' }],
-    }
-  );
-  assert.equal(allPass.available, true);
-  assert.equal(allPass.incomplete, false);
-  assert.equal(allPass.total, 5);
-  assert.deepEqual(allPass.counts, { passed: 4, failed: 0, pending: 0, skipped: 1 });
-  assert.equal(allPass.allCompletedPassed, false);
-  assert.equal(
-    summarizeCiEvidence([{ id: 30, name: 'Test scripts', status: 'completed', conclusion: 'success' }]).allCompletedPassed,
-    true
-  );
-  assert.deepEqual(allPass.passed, [
-    'Test scripts',
-    'Workflow lint (actionlint)',
-    'Workflow security analysis (zizmor)',
-    'ci/lint',
-  ]);
-  assert.equal(allPass.passed.some((n) => /ac gate/i.test(n)), false);
-  assert.match(allPass.summaryText, /4 passed, 0 failed, 0 pending/);
-
-  // 1b. Same-named jobs with distinct run IDs (independent workflows OR matrix jobs in same suite) stay separate
-  const crossSuiteConflict = summarizeCiEvidence([
-    { id: 10, name: 'test', check_suite: { id: 600 }, status: 'completed', conclusion: 'failure' },
-    { id: 20, name: 'test', check_suite: { id: 600 }, status: 'completed', conclusion: 'success' },
-  ]);
-  assert.equal(crossSuiteConflict.allCompletedPassed, false);
-  assert.deepEqual(crossSuiteConflict.counts, { passed: 1, failed: 1, pending: 0, skipped: 0 });
-
-  // 1c. Combined commit status state === 'failure' with empty statuses still blocks allCompletedPassed
-  const combinedFail = summarizeCiEvidence(
-    [{ id: 1, name: 'Test scripts', status: 'completed', conclusion: 'success' }],
-    { state: 'failure', statuses: [] }
-  );
-  assert.equal(combinedFail.allCompletedPassed, false);
-  assert.equal(combinedFail.counts.failed, 1);
-
-  // 1d. selfRunId excludes custom-named AC gate job by run URL provenance WITHOUT excluding sibling test jobs in same run
-  const selfByRunId = summarizeCiEvidence(
-    [
-      { id: 1, name: 'Test scripts', details_url: 'https://github.com/org/repo/actions/runs/9088/job/1', status: 'completed', conclusion: 'success' },
-      { id: 2, name: 'policy / pr-ac-gate', details_url: 'https://github.com/org/repo/actions/runs/9088/job/2', status: 'in_progress', conclusion: null },
-    ],
-    null,
-    { selfRunId: 9088 }
-  );
-  assert.equal(selfByRunId.allCompletedPassed, true);
-  assert.equal(selfByRunId.total, 1);
-
-  const siblingFailSameRun = summarizeCiEvidence(
-    [
-      { id: 1, name: 'Test scripts', details_url: 'https://github.com/org/repo/actions/runs/9088/job/1', status: 'completed', conclusion: 'failure' },
-      { id: 2, name: 'policy / pr-ac-gate', details_url: 'https://github.com/org/repo/actions/runs/9088/job/2', status: 'in_progress', conclusion: null },
-    ],
-    null,
-    { selfRunId: 9088 }
-  );
-  assert.equal(siblingFailSameRun.allCompletedPassed, false);
-  assert.equal(siblingFailSameRun.counts.failed, 1);
-
-  // Both a foreign Actions run AND a third-party GitHub App sharing the display name are retained (not silently discarded)
-  const foreignSameName = summarizeCiEvidence(
-    [
-      { id: 1, name: 'Test scripts', details_url: 'https://github.com/org/repo/actions/runs/7777/job/1', status: 'completed', conclusion: 'success' },
-      { id: 2, name: 'PR Lifecycle & AC Gate', details_url: 'https://github.com/org/repo/actions/runs/8888/job/2', status: 'completed', conclusion: 'failure' },
-      { id: 3, name: 'pr-ac-gate', app: { slug: 'third-party-ci' }, details_url: 'https://ci.example/1', status: 'completed', conclusion: 'failure' },
-    ],
-    null,
-    { selfRunId: 9088 }
-  );
-  assert.equal(foreignSameName.allCompletedPassed, false);
-  assert.equal(foreignSameName.counts.failed, 2);
-
-  // 2. Failing check-run or commit status (even with same name as a passing check-run) -> allCompletedPassed === false
-  const withFailure = summarizeCiEvidence(
-    [
-      { id: 1, name: 'lint', status: 'completed', conclusion: 'success' },
-      { id: 2, name: 'unit-tests', status: 'completed', conclusion: 'failure' },
-    ],
-    {
-      state: 'failure',
-      statuses: [
-        { context: 'external/e2e', state: 'error' },
-        { context: 'lint', state: 'failure' },
-      ],
-    }
-  );
-  assert.equal(withFailure.allCompletedPassed, false);
-  assert.deepEqual(withFailure.counts, { passed: 1, failed: 3, pending: 0, skipped: 0 });
-  assert.deepEqual(withFailure.failed, ['unit-tests', 'external/e2e', 'lint']);
-
-  // 3. Pending check-run -> allCompletedPassed === false
-  const withPending = summarizeCiEvidence(
-    [
-      { id: 1, name: 'lint', status: 'completed', conclusion: 'success' },
-      { id: 2, name: 'unit-tests', status: 'in_progress', conclusion: null },
-    ],
-    { state: 'pending', statuses: [] }
-  );
-  assert.equal(withPending.allCompletedPassed, false);
-  assert.deepEqual(withPending.counts, { passed: 1, failed: 0, pending: 1, skipped: 0 });
-  assert.deepEqual(withPending.pending, ['unit-tests']);
-
-  // 4. Only skipped/empty checks -> allCompletedPassed === false
-  assert.equal(
-    summarizeCiEvidence([{ id: 1, name: 'docs-only', status: 'completed', conclusion: 'skipped' }], null).allCompletedPassed,
-    false
-  );
-  assert.equal(summarizeCiEvidence([], null).allCompletedPassed, false);
-
-  // 5. fetchCommitCiEvidence gracefully handles 403 on both endpoints without throwing
-  const repo = 'littledog-inds/harness-mgr';
-  const forbiddenRes = await fetchCommitCiEvidence({
-    token: 'tok',
-    repo,
-    sha: SHA_A,
-    fetchImpl: async () => new Response(JSON.stringify({ message: 'Resource not accessible by integration' }), { status: 403 }),
-  });
-  assert.equal(forbiddenRes.available, false);
-  assert.equal(forbiddenRes.allCompletedPassed, false);
-  assert.equal(forbiddenRes.total, 0);
-
-  // 6. Partial 403 (check-runs succeeds, commit status returns 403) preserves observed runs for display
-  //    but marks inventory incomplete and prohibits allCompletedPassed
-  const partialRes = await fetchCommitCiEvidence({
-    token: 'tok',
-    repo,
-    sha: SHA_A,
-    fetchImpl: async (url) => {
-      if (url.includes('/check-runs')) {
-        return jsonResponse({
-          total_count: 2,
-          check_runs: [
-            { id: 1, name: 'Test scripts', status: 'completed', conclusion: 'success' },
-            { id: 2, name: 'PR Lifecycle & AC Gate', status: 'in_progress', conclusion: null },
-          ],
-        });
-      }
-      return new Response(JSON.stringify({ message: 'Forbidden' }), { status: 403 });
-    },
-  });
-  assert.equal(partialRes.available, true);
-  assert.equal(partialRes.incomplete, true);
-  assert.equal(partialRes.allCompletedPassed, false);
-  assert.deepEqual(partialRes.passed, ['Test scripts']);
-
-  // 7. Unread pagination pages mark inventory incomplete and prohibit allCompletedPassed
-  const paginatedRes = await fetchCommitCiEvidence({
-    token: 'tok',
-    repo,
-    sha: SHA_A,
-    fetchImpl: async (url) => {
-      if (url.includes('/check-runs')) {
-        return jsonResponse(
-          { total_count: 600, check_runs: [{ id: Math.floor(Math.random() * 1e6), name: 'Test scripts', status: 'completed', conclusion: 'success' }] },
-          200,
-          { Link: `<https://api.github.com/repos/${repo}/commits/${SHA_A}/check-runs?per_page=100&page=99>; rel="next"` }
-        );
-      }
-      return jsonResponse({ state: 'pending', statuses: [] });
-    },
-  });
-  assert.equal(paginatedRes.available, true);
-  assert.equal(paginatedRes.incomplete, true);
-  assert.equal(paginatedRes.allCompletedPassed, false);
-
-  // 8. If page 1 of combined commit status reports failure and page 2 errors out, observed failure is preserved
-  let statusPage = 0;
-  const page2FailRes = await fetchCommitCiEvidence({
-    token: 'tok',
-    repo,
-    sha: SHA_A,
-    fetchImpl: async (url) => {
-      if (url.includes('/check-runs')) {
-        return jsonResponse({
-          total_count: 1,
-          check_runs: [{ id: 1, name: 'Test scripts', status: 'completed', conclusion: 'success' }],
-        });
-      }
-      statusPage += 1;
-      if (statusPage === 1) {
-        return jsonResponse(
-          { state: 'failure', statuses: [{ context: 'external/check', state: 'failure' }] },
-          200,
-          { Link: `<https://api.github.com/repos/${repo}/commits/${SHA_A}/status?per_page=100&page=2>; rel="next"` }
-        );
-      }
-      return new Response('timeout', { status: 504 });
-    },
-  });
-  assert.equal(page2FailRes.available, true);
-  assert.equal(page2FailRes.incomplete, true);
-  assert.equal(page2FailRes.counts.failed, 1);
-  assert.equal(page2FailRes.allCompletedPassed, false);
+test('a criterion about CI or tests is recognized in any wording, and everyday words are not', () => {
+  const template = fs.readFileSync(path.join(REPO_ROOT, '.github/ISSUE_TEMPLATE/issue.yml'), 'utf8');
+  for (const text of TEMPLATE_CRITERIA) assert.ok(template.includes(`- [ ] ${text}`), `the default template must still say "${text}"`);
+  const aboutCi = [
+    ...TEMPLATE_CRITERIA,
+    'All CI jobs complete successfully',
+    'pytest passes',
+    'No test failures',
+    'All tests are successful',
+    'Integration tests pass',
+    'unit tests pass',
+    'npm run lint, npm run typecheck, and npm test pass cleanly.',
+    'node --test covers the parser',
+    'Adds a test for the parser',
+    'The parser is tested with empty input',
+    'actionlint / zizmor report nothing',
+    'The build succeeds on Windows',
+    'Builds without warnings',
+    'All required checks are green',
+    'No failing jobs',
+    'The release pipeline is green',
+    'Code coverage stays above 80%',
+    'npm run api:check is clean',
+    'Type checking finds nothing new',
+    'The suite runs through on Windows',
+    'GitHub Actions is happy',
+    'The e2e run is stable',
+    'No regressions',
+    'The code compiles on Windows',
+    'npm run build exits 0',
+    'The build exits with code 0',
+    'Returns a non-zero exit code',
+    'Exit status is 0',
+  ];
+  for (const text of aboutCi) assert.equal(isCiVerificationCriterion(text), true, text);
+  const notAboutCi = [
+    'The map shows network coverage by region',
+    'Adds a --json flag',
+    'README explains the setup',
+    'Tokens pass through unchanged',
+    'msg and title never appear in output.',
+    'The latest contest winner is shown',
+    'The form checks the postal code',
+    'Users can build a custom report',
+    'The workflow runs on pull requests',
+    'Escape exits the dialog',
+    '',
+  ];
+  for (const text of notAboutCi) assert.equal(isCiVerificationCriterion(text), false, text);
 });
 
-test('evaluateWithJev and evaluateWithGitHubModels receive bounded CI check-run evidence', async () => {
-  const ciEvidence = summarizeCiEvidence(
-    [
-      { id: 1, name: 'npm test', status: 'completed', conclusion: 'success' },
-      { id: 2, name: 'Workflow lint (actionlint)', status: 'completed', conclusion: 'success' },
-      { id: 3, name: 'Workflow security analysis (zizmor)', status: 'completed', conclusion: 'success' },
-      { id: 4, name: 'PR Lifecycle & AC Gate', status: 'in_progress', conclusion: null },
-    ],
-    { state: 'success', statuses: [{ context: 'ci/typecheck', state: 'success' }] }
-  );
-
-  let capturedJevBody = null;
-  const jevOut = await evaluateWithJev({
-    criteria: [{ issue: 10, text: 'npm run lint / typecheck / npm test pass' }],
-    prTitle: 'feat: add CI evidence',
-    diff: '+ok',
-    changedFiles: ['scripts/pr-lifecycle-ac.mjs'],
-    changedTests: ['test/pr-lifecycle-ac.test.mjs'],
-    ciEvidence,
-    apiKey: 'ts-key-123456',
+test('a criterion about CI or tests never reaches the model and gets no verdict', async () => {
+  let request = null;
+  const criteria = [...TEMPLATE_CRITERIA, 'Adds a --json flag'].map((text) => ({ issue: 10, text }));
+  const out = await evaluateCriteria({
+    criteria,
+    diff: '+flag',
+    changedFiles: ['src/cli.js'],
+    changedTests: ['test/cli.test.js'],
+    typesafeApiKey: 'fake',
     fetchImpl: async (_url, init) => {
-      capturedJevBody = JSON.parse(init.body);
-      return jsonResponse({ answers: { ac1: { type: 'noul', noul: 0.94 } } });
+      request = init.body;
+      return jsonResponse({ answers: { ac1: { type: 'noul', noul: 0.99 } } });
     },
   });
-  assert.equal(jevOut.results[0].verdict, 'PASS');
-  assert.equal(capturedJevBody.state.ci_checks.available, true);
-  assert.equal(capturedJevBody.state.ci_checks.all_passed, true);
-  assert.equal(capturedJevBody.state.ci_checks.passed_count, 4);
-  assert.deepEqual(capturedJevBody.state.ci_checks.passed, [
-    'npm test',
-    'Workflow lint (actionlint)',
-    'Workflow security analysis (zizmor)',
-    'ci/typecheck',
+  assert.deepEqual(Object.keys(JSON.parse(request).questions), ['ac1']);
+  assert.deepEqual(JSON.parse(request).state.criteria, { ac1: 'Adds a --json flag' });
+  assert.doesNotMatch(request, /adversarial review|covered by tests|ci_checks/);
+  assert.deepEqual(out.results.map((r) => r.verdict), ['UNVERIFIED', 'UNVERIFIED', 'PASS']);
+  for (const row of out.results.slice(0, 2)) assert.equal(row.evidence, 'About CI or tests: look at the checks');
+
+  const noRequest = async () => assert.fail('nothing is left to ask');
+  const onlyCi = await evaluateCriteria({ criteria: criteria.slice(0, 2), typesafeApiKey: 'fake', fetchImpl: noRequest });
+  assert.equal(onlyCi.evaluator, 'none');
+  assert.deepEqual(onlyCi.results.map((r) => r.verdict), ['UNVERIFIED', 'UNVERIFIED']);
+  const noKey = await evaluateCriteria({ criteria, fetchImpl: noRequest });
+  assert.deepEqual(noKey.results.map((r) => r.evidence), [
+    'About CI or tests: look at the checks',
+    'About CI or tests: look at the checks',
+    'Not evaluated; check by hand',
   ]);
-  assert.match(capturedJevBody.questions.ac1.instructions, /state\.ci_checks/);
-  assert.match(jevOut.results[0].evidence, /CI 4\/4 passed/);
 
-  let capturedModelsBody = null;
-  const modelsOut = await evaluateWithGitHubModels({
-    criteria: [{ issue: 10, text: 'actionlint / zizmor pass' }],
-    prTitle: 'feat: add CI evidence',
-    diff: '+ok',
-    changedFiles: ['.github/workflows/pr-ac-gate-reusable.yml'],
-    changedTests: [],
-    ciEvidence,
-    token: 'gh-tok-123456',
-    fetchImpl: async (_url, init) => {
-      capturedModelsBody = JSON.parse(init.body);
-      return jsonResponse({
-        choices: [
-          {
-            message: {
-              content: JSON.stringify({
-                results: [
-                  {
-                    id: 'ac1',
-                    verdict: 'PASS',
-                    confidence: 0.95,
-                    evidence: 'actionlint and zizmor check-runs concluded with success.',
-                  },
-                ],
-              }),
-            },
-          },
-        ],
-      });
-    },
+  // 24 criteria about CI do not use up the cap for the others
+  const many = [...Array(24).fill('Tests pass'), ...Array.from({ length: 25 }, (_, i) => `Flag ${i}`)];
+  const answers = Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`ac${i + 1}`, { type: 'noul', noul: 0.9 }]));
+  const capped = await evaluateWithJev({
+    criteria: many.map((text) => ({ issue: 10, text })),
+    apiKey: 'fake',
+    fetchImpl: async () => jsonResponse({ answers }),
   });
-  assert.equal(modelsOut.results[0].verdict, 'PASS');
-  assert.match(capturedModelsBody.messages[0].content, /GitHub CI check-run results/);
-  assert.match(capturedModelsBody.messages[1].content, /### GitHub CI Check Results/);
-  assert.match(capturedModelsBody.messages[1].content, /Workflow lint \(actionlint\)/);
-  assert.match(capturedModelsBody.messages[1].content, /Workflow security analysis \(zizmor\)/);
-  assert.equal(capturedModelsBody.messages[1].content.includes('PR Lifecycle & AC Gate'), false);
-
-  // Unavailable CI evidence explicitly indicates unavailability
-  let unavailableModelsBody = null;
-  await evaluateCriteria({
-    criteria: [{ issue: 10, text: 'All tests pass' }],
-    diff: '+ok',
-    ciEvidence: summarizeCiEvidence([], null, { available: false }),
-    githubToken: 'gh-tok-123456',
-    fetchImpl: async (_url, init) => {
-      unavailableModelsBody = JSON.parse(init.body);
-      return jsonResponse({
-        choices: [
-          {
-            message: {
-              content: JSON.stringify({
-                results: [{ id: 'ac1', verdict: 'FAIL', confidence: 0.2, evidence: 'CI status unavailable' }],
-              }),
-            },
-          },
-        ],
-      });
-    },
-  });
-  assert.match(unavailableModelsBody.messages[1].content, /Unavailable \(check-run or commit status data not available/);
-
-  // Skipped checks keep all_passed false in both evaluators
-  const skippedEvidence = summarizeCiEvidence([
-    actionsJobRun(1, 'CI / lint'),
-    actionsJobRun(2, 'Integration tests', { conclusion: 'skipped' }),
-  ]);
-  assert.equal(skippedEvidence.allCompletedPassed, false);
-  let skippedJevBody = null;
-  await evaluateWithJev({
-    criteria: [{ issue: 10, text: 'All tests pass' }],
-    diff: '+ok',
-    ciEvidence: skippedEvidence,
-    apiKey: 'ts-key-123456',
-    fetchImpl: async (_url, init) => {
-      skippedJevBody = JSON.parse(init.body);
-      return jsonResponse({ answers: { ac1: { type: 'noul', noul: 0.2 } } });
-    },
-  });
-  assert.equal(skippedJevBody.state.ci_checks.all_passed, false);
-  assert.equal(skippedJevBody.state.ci_checks.skipped_count, 1);
+  assert.equal(capped.results.filter((r) => r.verdict === 'PASS').length, 25);
 });
 
-test('runGate forwards CI check-run evidence to evaluator and gracefully tolerates 403 permissions', async () => {
-  const repo = 'littledog-inds/harness-mgr';
-  const pr = {
-    number: 88,
-    title: 'feat: ci evidence',
-    user: { login: 'dev1' },
-    author_association: 'MEMBER',
-    labels: [],
-    changed_files: 1,
-    base: { sha: SHA_BASE, repo: { full_name: repo } },
-    head: { sha: SHA_A, ref: 'feat/ci-evidence', repo: { full_name: repo } },
-    body: 'Closes #300',
+test('a credential without quotes is cut out up to the end of its line, in both requests', async () => {
+  const cases = {
+    'DB_PASSWORD=Ab!s3cr@t s3cr#t%\nnext line': 'DB_PASSWORD=[REDACTED]\nnext line',
+    'api_key: s3cr!t, port: 1\r\nnext line': 'api_key: [REDACTED]\r\nnext line',
+    'password=s3': 'password=[REDACTED]',
+    'password="s3cr@t and no end\nnext line': 'password=[REDACTED]\nnext line',
+    'password="a"s3cr@t\nnext line': 'password=[REDACTED]\nnext line',
+    '{"password": "s3cr\\"@t", "port": 1}': '{"password": [REDACTED], "port": 1}',
+    "client_secret = 's3cr@t'; go()": 'client_secret = [REDACTED]; go()',
   };
-  const issue300 = {
-    number: 300,
-    url: `https://api.github.com/repos/${repo}/issues/300`,
-    repository_url: `https://api.github.com/repos/${repo}`,
-    labels: [{ name: 'type: feature' }, { name: 'priority: P1' }, { name: 'effort: S' }],
-    milestone: { number: 1, title: 'v2.16.0', state: 'open' },
-    body: '## Acceptance Criteria\n- [ ] unit tests pass\n',
-  };
+  for (const [text, clean] of Object.entries(cases)) {
+    assert.equal(redactForInference(text), clean);
+    assert.equal(redactForInference(clean), clean, 'a second pass must change nothing');
+    const triage = buildJevTriageRequest({ repoLabels: ['type: bug'], redactedTitle: text, redactedBody: text }).payload;
+    let gate = '';
+    await evaluateWithJev({
+      criteria: [{ issue: 10, text: `Documents ${text}` }],
+      prTitle: text,
+      diff: buildBoundedPrDiff([{ filename: 'notes.md', status: 'added', patch: text }]).diff,
+      apiKey: 'fake',
+      fetchImpl: async (_url, init) => {
+        gate = init.body;
+        return jsonResponse({ answers: { ac1: { type: 'noul', noul: 0.9 } } });
+      },
+    });
+    for (const request of [triage, gate]) {
+      assert.ok(request.includes('[REDACTED]'), text);
+      assert.doesNotMatch(request, /s3/, text);
+    }
+  }
+});
 
-  let jevPayloadWithCi = null;
-  let postedWithCi = '';
-  const passGate = await runGate({
-    token: 'tok',
-    repo,
-    prNumber: 88,
-    runId: 9088,
-    typesafeApiKey: 'ts-key-123456',
-    enforceLifecycle: true,
-    enforceAc: true,
-    fetchImpl: async (url, init = {}) => {
-      const method = init.method || 'GET';
-      if (url.includes('typesafe.ai')) {
-        jevPayloadWithCi = JSON.parse(init.body);
-        return jsonResponse({ answers: { ac1: { type: 'noul', noul: 0.96 } } });
-      }
-      const u = new URL(url);
-      if (u.pathname === `/repos/${repo}/pulls/88`) return jsonResponse(pr);
-      if (u.pathname === `/repos/${repo}/milestones`) return jsonResponse([{ number: 1, state: 'open' }]);
-      if (u.pathname === `/repos/${repo}/issues/300`) return jsonResponse(issue300);
-      if (u.pathname === `/repos/${repo}/compare/${SHA_BASE}...${SHA_A}`) {
-        return jsonResponse({ files: [{ filename: 'test/a.test.mjs', status: 'modified', patch: '+ok' }] });
-      }
-      if (u.pathname === `/repos/${repo}/commits/${SHA_A}/check-runs`) {
-        return jsonResponse({
-          total_count: 2,
-          check_runs: [
-            actionsJobRun(1, 'Test scripts', { repo }),
-            actionsJobRun(2, 'PR Lifecycle & AC Gate', { repo, runId: 9088, status: 'in_progress', conclusion: null }),
-          ],
-        });
-      }
-      if (u.pathname === `/repos/${repo}/commits/${SHA_A}/status`) {
-        return jsonResponse({ state: 'pending', statuses: [] });
-      }
-      if (u.pathname === `/repos/${repo}/issues/88/comments` && method === 'GET') return jsonResponse([]);
-      if (u.pathname === `/repos/${repo}/issues/88/comments` && method === 'POST') {
-        postedWithCi = JSON.parse(init.body).body;
-        return jsonResponse({ id: 700 });
-      }
-      throw new Error(`Unexpected request: ${method} ${url}`);
-    },
-  });
-  assert.equal(passGate.passed, true);
-  assert.equal(jevPayloadWithCi.state.ci_checks.available, true);
-  assert.deepEqual(jevPayloadWithCi.state.ci_checks.passed, ['Test scripts']);
-  assert.match(postedWithCi, /\*\*CI checks observed:\*\* 1 passed, 0 failed, 0 pending/);
-
-  // 403 on check-runs & status must NOT crash runGate and passes available:false into evaluator
-  let jevPayload403 = null;
-  const fallbackGate = await runGate({
-    token: 'tok',
-    repo,
-    prNumber: 88,
-    runId: 9089,
-    typesafeApiKey: 'ts-key-123456',
-    enforceLifecycle: true,
-    enforceAc: false,
-    fetchImpl: async (url, init = {}) => {
-      const method = init.method || 'GET';
-      if (url.includes('typesafe.ai')) {
-        jevPayload403 = JSON.parse(init.body);
-        return jsonResponse({ answers: { ac1: { type: 'noul', noul: 0.2 } } });
-      }
-      const u = new URL(url);
-      if (u.pathname === `/repos/${repo}/pulls/88`) return jsonResponse(pr);
-      if (u.pathname === `/repos/${repo}/milestones`) return jsonResponse([{ number: 1, state: 'open' }]);
-      if (u.pathname === `/repos/${repo}/issues/300`) return jsonResponse(issue300);
-      if (u.pathname === `/repos/${repo}/compare/${SHA_BASE}...${SHA_A}`) {
-        return jsonResponse({ files: [{ filename: 'test/a.test.mjs', status: 'modified', patch: '+ok' }] });
-      }
-      if (u.pathname === `/repos/${repo}/commits/${SHA_A}/check-runs`) {
-        return new Response(JSON.stringify({ message: 'Resource not accessible by integration' }), { status: 403 });
-      }
-      if (u.pathname === `/repos/${repo}/commits/${SHA_A}/status`) {
-        return new Response(JSON.stringify({ message: 'Resource not accessible by integration' }), { status: 403 });
-      }
-      if (u.pathname === `/repos/${repo}/issues/88/comments` && method === 'GET') return jsonResponse([]);
-      if (u.pathname === `/repos/${repo}/issues/88/comments` && method === 'POST') return jsonResponse({ id: 701 });
-      throw new Error(`Unexpected request: ${method} ${url}`);
-    },
-  });
-  assert.equal(fallbackGate.passed, true);
-  assert.equal(fallbackGate.acPassed, false);
-  assert.equal(fallbackGate.results[0].verdict, 'FAIL');
-  assert.equal(jevPayload403.state.ci_checks.available, false);
-
-  // Bounded pending-CI poll waits for in-progress checks to finish before evaluating
-  let ciPolls = 0;
-  let polledJevPayload = null;
-  const polledGate = await runGate({
-    token: 'tok',
-    repo,
-    prNumber: 88,
-    runId: 9091,
-    typesafeApiKey: 'ts-key-123456',
-    enforceLifecycle: true,
-    enforceAc: true,
-    ciWaitMaxMs: 500,
-    ciPollIntervalMs: 5,
-    fetchImpl: async (url, init = {}) => {
-      const method = init.method || 'GET';
-      if (url.includes('typesafe.ai')) {
-        polledJevPayload = JSON.parse(init.body);
-        return jsonResponse({ answers: { ac1: { type: 'noul', noul: 0.96 } } });
-      }
-      const u = new URL(url);
-      if (u.pathname === `/repos/${repo}/pulls/88`) return jsonResponse(pr);
-      if (u.pathname === `/repos/${repo}/milestones`) return jsonResponse([{ number: 1, state: 'open' }]);
-      if (u.pathname === `/repos/${repo}/issues/300`) return jsonResponse(issue300);
-      if (u.pathname === `/repos/${repo}/compare/${SHA_BASE}...${SHA_A}`) {
-        return jsonResponse({ files: [{ filename: 'test/a.test.mjs', status: 'modified', patch: '+ok' }] });
-      }
-      if (u.pathname === `/repos/${repo}/commits/${SHA_A}/check-runs`) {
-        ciPolls += 1;
-        return jsonResponse({
-          total_count: 1,
-          check_runs: [
-            actionsJobRun(1, 'Test scripts', {
-              repo,
-              status: ciPolls === 1 ? 'in_progress' : 'completed',
-              conclusion: ciPolls === 1 ? null : 'success',
-            }),
-          ],
-        });
-      }
-      if (u.pathname === `/repos/${repo}/commits/${SHA_A}/status`) {
-        return jsonResponse({ state: 'pending', statuses: [] });
-      }
-      if (u.pathname === `/repos/${repo}/issues/88/comments` && method === 'GET') return jsonResponse([]);
-      if (u.pathname === `/repos/${repo}/issues/88/comments` && method === 'POST') return jsonResponse({ id: 703 });
-      throw new Error(`Unexpected request: ${method} ${url}`);
-    },
-  });
-  assert.equal(ciPolls, 2); // poll 1 (in_progress), poll 2 (completed)
-  assert.equal(polledJevPayload.state.ci_checks.passed_count, 1);
-  assert.equal(polledGate.acPassed, true);
-  assert.equal(polledGate.passed, true);
+test('no key block, whole or cut off, reaches the request of the gate', async () => {
+  const secret = 'lQOYBFsecretkeymaterial';
+  for (const kind of ['PRIVATE KEY', 'PGP PRIVATE KEY BLOCK', 'OPENSSH PRIVATE KEY']) {
+    const [begin, end] = ['BEGIN', 'END'].map((word) => `-----${word} ${kind}-----`);
+    const variants = {
+      whole: `+a\n+${begin}\n+\n+${secret}\n+${end}\n+b`,
+      'without its end': `+a\n+${begin}\n+${secret}`,
+      'without its start': `+${secret}\n+${end}\n+b`,
+    };
+    for (const [label, patch] of Object.entries(variants)) {
+      const { diff } = buildBoundedPrDiff([{ filename: 'notes.txt', status: 'added', patch }]);
+      let request = '';
+      await evaluateWithJev({
+        criteria: [{ issue: 10, text: `Documents the key ${patch}` }],
+        prTitle: patch,
+        diff,
+        apiKey: 'fake',
+        fetchImpl: async (_url, init) => {
+          request = init.body;
+          return jsonResponse({ answers: { ac1: { type: 'noul', noul: 0.9 } } });
+        },
+      });
+      assert.ok(request.includes('[REDACTED]'), `${kind} ${label}`);
+      assert.equal(request.includes(secret), false, `${kind} ${label}`);
+    }
+  }
 });
 
 test('runCheckoff retries concurrent edits up to 3 attempts without clobbering concurrent body edits', async () => {
@@ -1720,7 +1453,7 @@ test('runCheckoff retries concurrent edits up to 3 attempts without clobbering c
     dateStr: '2026-12-14',
   });
 
-  const makeRetryScenario = ({ snapshots }) => {
+  const makeRetryScenario = ({ snapshots, gate = gateBody }) => {
     let reads = 0;
     const patchedBodies = [];
     const postedWarnings = [];
@@ -1731,7 +1464,7 @@ test('runCheckoff retries concurrent edits up to 3 attempts without clobbering c
         return jsonResponse({
           data: {
             node: {
-              body: gateBody,
+              body: gate,
               createdAt: '2026-12-14T10:00:30Z',
               author: { login: 'github-actions' },
               lastEditedAt: null,
@@ -1752,7 +1485,7 @@ test('runCheckoff retries concurrent edits up to 3 attempts without clobbering c
         });
       }
       if (u.pathname === `/repos/${repo}/issues/61/comments`) {
-        return jsonResponse([{ id: 1, node_id: 'IC_61', user: { login: 'github-actions[bot]' }, body: gateBody }]);
+        return jsonResponse([{ id: 1, node_id: 'IC_61', user: { login: 'github-actions[bot]' }, body: gate }]);
       }
       if (u.pathname === `/repos/${repo}/issues/210` && method === 'GET') {
         const snap = snapshots[Math.min(reads, snapshots.length - 1)];
@@ -1778,6 +1511,62 @@ test('runCheckoff retries concurrent edits up to 3 attempts without clobbering c
     };
     return { fetchImpl, patchedBodies, postedWarnings, getReads: () => reads };
   };
+
+  // A gate that evaluated nothing checks nothing off, and the warning does not call that a failure
+  const unread = makeRetryScenario({
+    gate: formatGateComment({
+      prNumber: 61,
+      headSha: SHA_A,
+      baseSha: SHA_BASE,
+      runId: 9001,
+      lifecyclePassed: true,
+      linkedIssues: [210],
+      criteriaResults: [{ issue: 210, text: 'First criterion', verdict: 'UNVERIFIED', confidence: 0, evidence: 'Not evaluated' }],
+      evaluator: 'unavailable',
+    }),
+    snapshots: [{ updated_at: '2026-12-14T10:01:00Z', body: '## Acceptance Criteria\n- [ ] First criterion\n' }],
+  });
+  await runCheckoff({ token: 'tok', repo, prNumber: 61, fetchImpl: unread.fetchImpl, closeRetryDelayMs: 0 });
+  assert.equal(unread.patchedBodies.length, 0);
+  assert.match(unread.postedWarnings[0], /Nothing evaluated the acceptance criteria on PR #61/);
+  assert.match(unread.postedWarnings[0], /- First criterion \(UNVERIFIED\)/);
+
+  // The row about CI is never ticked, whether an older gate version stored a PASS for it or this one stored
+  // UNVERIFIED, and alone it starts no new question to the model
+  const ciRow = 'Lint, CI, and adversarial review pass';
+  for (const stored of ['PASS', 'UNVERIFIED']) {
+    const scenario = makeRetryScenario({
+      gate: formatGateComment({
+        prNumber: 61,
+        headSha: SHA_A,
+        baseSha: SHA_BASE,
+        runId: 9001,
+        lifecyclePassed: true,
+        linkedIssues: [210],
+        criteriaResults: [
+          { issue: 210, text: 'First criterion', verdict: 'PASS', confidence: 0.9, evidence: 'ok' },
+          { issue: 210, text: ciRow, verdict: stored, confidence: 0.9, evidence: 'ok' },
+        ],
+        evaluator: 'jev',
+      }),
+      snapshots: [{ updated_at: '2026-12-14T10:01:00Z', body: `## Acceptance Criteria\n- [ ] First criterion\n- [ ] ${ciRow}\n` }],
+    });
+    const urls = [];
+    await runCheckoff({
+      token: 'tok',
+      repo,
+      prNumber: 61,
+      typesafeApiKey: 'fake',
+      closeRetryDelayMs: 0,
+      fetchImpl: (url, init) => {
+        urls.push(url);
+        return scenario.fetchImpl(url, init);
+      },
+    });
+    assert.deepEqual(scenario.patchedBodies, [`## Acceptance Criteria\n- [x] First criterion\n- [ ] ${ciRow}\n`], stored);
+    assert.match(scenario.postedWarnings[0], /No model decides a criterion about CI or tests/, stored);
+    assert.equal(urls.some((url) => /typesafe|\/files/.test(url)), false, stored);
+  }
 
   // Attempt 2 succeeds after 1 concurrent human edit, preserving the concurrent edit!
   const retry2 = makeRetryScenario({
@@ -2027,52 +1816,11 @@ test('buildBoundedPrDiff prioritizes code/tests over large docs and preserves la
   assert.match(built.diff, /test\/backup-time-machine\.test\.js/);
 });
 
-test('evaluateWithJev isolates functional criteria from pending CI and runCheckoff re-evaluates stale pending verdicts post-merge', async () => {
-  assert.equal(isCiVerificationCriterion('msg and title never appear in output.'), false);
-  assert.equal(isCiVerificationCriterion('npm run lint, npm run typecheck, and npm test pass cleanly.'), true);
-
-  let capturedJev = null;
-  await evaluateWithJev({
-    criteria: [
-      { issue: 1078, text: 'msg and title never appear in output.' },
-      { issue: 1078, text: 'npm run lint and npm test pass cleanly.' },
-    ],
-    prTitle: 'feat(mux): agent state',
-    diff: '+const safe = true;',
-    changedFiles: ['src/mux/rex.js', 'test/mux.test.js'],
-    changedTests: ['test/mux.test.js'],
-    ciEvidence: {
-      available: true,
-      incomplete: false,
-      total: 20,
-      counts: { passed: 10, failed: 0, pending: 10, skipped: 0 },
-      passed: ['Static analysis'],
-      failed: [],
-      pending: ['windows-latest / Node 26'],
-      skipped: [],
-      allCompletedPassed: false,
-      summaryText: 'CI checks (20 total: 10 passed, 0 failed, 10 pending)',
-    },
-    apiKey: 'ts-key-123456',
-    fetchImpl: async (_url, init) => {
-      capturedJev = JSON.parse(init.body);
-      return jsonResponse({
-        answers: {
-          ac1: { type: 'noul', noul: 0.92 },
-          ac2: { type: 'noul', noul: 0.85 },
-        },
-      });
-    },
-  });
-  assert.match(capturedJev.questions.ac1.instructions, /do not penalize this criterion for in-progress CI checks/i);
-  assert.match(capturedJev.questions.ac2.instructions, /no failing, pending, or unavailable checks/i);
-
-  // Post-merge checkoff re-evaluates when stored PR-time gate verdict had FAIL due to pending CI
+test('runCheckoff asks once more about criteria without a stored PASS, and never about CI or tests', async () => {
   const repo = 'littledog-inds/demo';
-  const staleFailHash = computeCriterionHash(500, 'Implement feature X cleanly');
   const staleGateBody = [
     AC_GATE_MARKER,
-    'stale pending gate',
+    'gate comment of an older version, which could pass a criterion about tests',
     `<!-- hm-ac-gate-data:${JSON.stringify({
       v: 1,
       headSha: SHA_A,
@@ -2083,13 +1831,19 @@ test('evaluateWithJev isolates functional criteria from pending CI and runChecko
       lifecyclePassed: true,
       evaluator: 'jev',
       overflowCount: 0,
-      criteria: [{ issue: 500, hash: staleFailHash, verdict: 'FAIL', confidence: 0.12 }],
+      criteria: [
+        ['Implement feature X cleanly', 'FAIL'],
+        ['Describes feature X', 'PASS'],
+        ['Integration tests pass', 'PASS'],
+      ].map(([text, verdict]) => ({ issue: 500, hash: computeCriterionHash(500, text), verdict, confidence: 0.5 })),
     })} -->`,
   ].join('\n');
 
   const patchedBodies = [];
-  let reevalCalled = false;
-  const res = await runCheckoff({
+  const asked = [];
+  const warnings = [];
+  const file = { filename: 'src/x.js', status: 'added', additions: 10, deletions: 0, patch: '+export const x = 1;' };
+  const checkoff = (files, changedFiles) => runCheckoff({
     token: 'tok',
     repo,
     prNumber: 95,
@@ -2098,7 +1852,7 @@ test('evaluateWithJev isolates functional criteria from pending CI and runChecko
     fetchImpl: async (url, init = {}) => {
       const method = init.method || 'GET';
       if (url.includes('typesafe.ai')) {
-        reevalCalled = true;
+        asked.push(...Object.values(JSON.parse(init.body).state.criteria));
         return jsonResponse({ answers: { ac1: { type: 'noul', noul: 0.94 } } });
       }
       const u = new URL(url);
@@ -2107,7 +1861,7 @@ test('evaluateWithJev isolates functional criteria from pending CI and runChecko
           data: {
             node: {
               body: staleGateBody,
-              createdAt: '2026-12-16T10:00:30Z',
+              createdAt: '2026-12-14T10:00:30Z',
               author: { login: 'github-actions' },
               lastEditedAt: null,
               editor: null,
@@ -2122,6 +1876,7 @@ test('evaluateWithJev isolates functional criteria from pending CI and runChecko
           number: 95,
           title: 'feat: feature X',
           merged: true,
+          changed_files: changedFiles,
           base: { sha: SHA_BASE, repo: { full_name: repo } },
           head: { sha: SHA_A, repo: { full_name: repo } },
           body: 'Closes #500',
@@ -2131,13 +1886,7 @@ test('evaluateWithJev isolates functional criteria from pending CI and runChecko
         return jsonResponse([{ id: 1, node_id: 'IC_95', user: { login: 'github-actions[bot]' }, body: staleGateBody }]);
       }
       if (u.pathname === `/repos/${repo}/pulls/95/files`) {
-        return jsonResponse([{ filename: 'src/x.js', status: 'added', additions: 10, deletions: 0, patch: '+export const x = 1;' }]);
-      }
-      if (u.pathname === `/repos/${repo}/commits/${SHA_A}/check-runs`) {
-        return jsonResponse({ total_count: 1, check_runs: [actionsJobRun(1, 'CI Gate', { repo })] });
-      }
-      if (u.pathname === `/repos/${repo}/commits/${SHA_A}/status`) {
-        return jsonResponse({ state: 'success', statuses: [] });
+        return jsonResponse(files);
       }
       if (u.pathname === `/repos/${repo}/issues/500` && method === 'GET') {
         return jsonResponse({
@@ -2146,7 +1895,7 @@ test('evaluateWithJev isolates functional criteria from pending CI and runChecko
           updated_at: '2026-12-16T10:01:00Z',
           url: `https://api.github.com/repos/${repo}/issues/500`,
           repository_url: `https://api.github.com/repos/${repo}`,
-          body: '## Acceptance Criteria\n- [ ] Implement feature X cleanly\n',
+          body: '## Acceptance Criteria\n- [ ] Implement feature X cleanly\n- [ ] Describes feature X\n- [ ] Integration tests pass\n',
         });
       }
       if (u.pathname === `/repos/${repo}/issues/500` && method === 'PATCH') {
@@ -2154,13 +1903,33 @@ test('evaluateWithJev isolates functional criteria from pending CI and runChecko
         return jsonResponse({ number: 500 });
       }
       if (u.pathname === `/repos/${repo}/issues/500/comments` && method === 'GET') return jsonResponse([]);
+      if (u.pathname === `/repos/${repo}/issues/500/comments` && method === 'POST') {
+        warnings.push(JSON.parse(init.body).body);
+        return jsonResponse({ id: 2 });
+      }
       throw new Error(`Unexpected request: ${method} ${url}`);
     },
   });
 
-  assert.equal(reevalCalled, true);
+  const res = await checkoff([file], 1);
+  assert.deepEqual(asked, ['Implement feature X cleanly']);
   assert.equal(res.postMergeReeval, true);
-  assert.equal(res.updatedIssues.length, 1);
-  assert.equal(res.warnedIssues.length, 0);
-  assert.equal(patchedBodies[0], '## Acceptance Criteria\n- [x] Implement feature X cleanly\n');
+  assert.deepEqual(patchedBodies, [
+    '## Acceptance Criteria\n- [x] Implement feature X cleanly\n- [x] Describes feature X\n- [ ] Integration tests pass\n',
+  ]);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /- Integration tests pass \(UNVERIFIED, look at the checks\)/);
+
+  // GitHub gives another number of files than the pull request has: no question, and no tick without a stored PASS
+  for (const [files, changedFiles] of [[[], 2], [[file], 2], [[], 0], [[file], undefined]]) {
+    asked.length = 0;
+    patchedBodies.length = 0;
+    const incomplete = await checkoff(files, changedFiles);
+    const label = `${files.length} of ${changedFiles} files`;
+    assert.deepEqual(asked, [], label);
+    assert.equal(incomplete.postMergeReeval, false, label);
+    assert.deepEqual(patchedBodies, [
+      '## Acceptance Criteria\n- [ ] Implement feature X cleanly\n- [x] Describes feature X\n- [ ] Integration tests pass\n',
+    ], label);
+  }
 });
