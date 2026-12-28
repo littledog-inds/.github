@@ -1,4 +1,8 @@
-name: Reusable Zero-Secret AI Issue Triage (GitHub Models)
+# Asks TypeSafe Jev when the caller sets `jev_mode` and passes `typesafe_api_key`. Without them, or
+# when the answer is not certain enough, the run changes nothing, says so in the job summary and
+# ends green.
+
+name: Reusable AI Issue Triage (TypeSafe)
 
 on:
   workflow_call:
@@ -13,10 +17,10 @@ on:
         required: true
         type: string
       model:
-        description: GitHub Models model ID to use for triage
+        description: Ignored since GitHub Models was retired on 2026-07-30; kept so that callers that still pass it keep starting
         required: false
         type: string
-        default: 'openai/gpt-4.1-mini'
+        default: ''
       trigger_mode:
         description: Trigger mode ('opened', 'command', or 'sweep')
         required: false
@@ -38,7 +42,7 @@ on:
         type: string
         default: '5'
       jev_mode:
-        description: Optional TypeSafe Jev mode ('off', 'shadow', or 'primary')
+        description: TypeSafe Jev mode ('off', 'shadow' to log the proposal only, or 'primary' to apply it)
         required: false
         type: string
         default: 'off'
@@ -49,7 +53,7 @@ on:
         default: 'jev-1.14.0'
     secrets:
       typesafe_api_key:
-        description: Optional TypeSafe Jev API key for shadow or primary issue triage
+        description: Optional TypeSafe Jev API key; without it nothing is triaged automatically
         required: false
 
 permissions: {}
@@ -62,7 +66,6 @@ jobs:
     permissions:
       contents: read
       issues: write
-      models: read
     concurrency:
       group: reusable-ai-triage-${{ github.repository }}-${{ inputs.issue_number || inputs.trigger_mode }}
       cancel-in-progress: false
@@ -128,13 +131,12 @@ jobs:
           node-version: '24'
           package-manager-cache: false
 
-      - name: Run GitHub Models AI triage
+      - name: Run AI triage
         env:
           GITHUB_TOKEN: ${{ github.token }}
           TYPESAFE_API_KEY: ${{ secrets.typesafe_api_key }}
           REPO: ${{ github.repository }}
           ISSUE_NUMBER: ${{ inputs.issue_number }}
-          MODEL: ${{ inputs.model }}
           AI_TRIAGE_JEV_MODE: ${{ inputs.jev_mode }}
           JEV_MODEL: ${{ inputs.jev_model }}
           TRIGGER_MODE: ${{ inputs.trigger_mode }}
@@ -214,11 +216,12 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           ISSUE_NUMBER: ''
-          MODEL: ${{ inputs.model }}
           TRIGGER_MODE: sweep
           TRUSTED_LOGINS: ${{ inputs.trusted_logins }}
           MAX_SWEEP_ISSUES: ${{ inputs.max_sweep_issues }}
           SWEEP_DISCOVER_ONLY: '1'
+          AI_TRIAGE_JEV_MODE: ${{ inputs.jev_mode }}
+          TYPESAFE_KEY_PRESENT: ${{ secrets.typesafe_api_key != '' }}
         run: node "${GITHUB_WORKSPACE}/.triage-kit/scripts/ai-triage.mjs"
 
   sweep_triage:
@@ -229,7 +232,6 @@ jobs:
     permissions:
       contents: read
       issues: write
-      models: read
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -260,13 +262,12 @@ jobs:
           node-version: '24'
           package-manager-cache: false
 
-      - name: Run GitHub Models AI triage for swept issue
+      - name: Run AI triage for swept issue
         env:
           GITHUB_TOKEN: ${{ github.token }}
           TYPESAFE_API_KEY: ${{ secrets.typesafe_api_key }}
           REPO: ${{ github.repository }}
           ISSUE_NUMBER: ${{ matrix.issue_number }}
-          MODEL: ${{ inputs.model }}
           AI_TRIAGE_JEV_MODE: ${{ inputs.jev_mode }}
           JEV_MODEL: ${{ inputs.jev_model }}
           TRIGGER_MODE: sweep

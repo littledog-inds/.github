@@ -1,3 +1,7 @@
+# Callers that do not upload SARIF use zizmor-read-only-reusable.yml. GitHub checks the rights that a
+# job declares before it looks at any input, so this file needs `security-events: write` from its
+# caller even with `upload_sarif: false`.
+
 name: Reusable Workflow Security Analysis (zizmor)
 
 on:

@@ -225,9 +225,16 @@ function assertValidCallerSuite(suiteDir, expectedSha) {
     if (spec.file === 'secrets.yml') {
       assert.doesNotMatch(text, /^concurrency:/m, 'secrets.yml caller must rely on reusable job-level concurrency after base-change filter');
     }
+    if (spec.file === 'zizmor.yml') {
+      assert.match(text, /security-events:\s*write/, `${spec.file}: must grant the right that the default SARIF upload needs`);
+    }
+    if (spec.file === 'ai-triage.yml') {
+      const modes = [...text.matchAll(/^ {6}jev_mode: (.*)$/gm)].map((m) => m[1]);
+      const byVariable = "${{ vars.AI_TRIAGE_JEV_MODE || 'off' }}";
+      assert.deepEqual(modes, [byVariable, byVariable], `${spec.file}: TypeSafe must stay off until the repository turns it on`);
+    }
     if (spec.file === 'pr-ac-gate.yml') {
-      assert.match(text, /checks:\s*read/, `${spec.file}: must grant checks: read for reusable workflow`);
-      assert.match(text, /statuses:\s*read/, `${spec.file}: must grant statuses: read for reusable workflow`);
+      assert.doesNotMatch(text, /^ {6}(?:checks|statuses):/m, `${spec.file}: must not grant rights that the gate no longer uses`);
     }
     // Verify EVERY calling job's effective permissions (job-level override OR workflow-level default)
     // grant the max permission level required across all jobs in the local reusable workflow.

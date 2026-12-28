@@ -287,6 +287,7 @@ test('reusable security and hygiene workflows enforce SHA pinning, minimal permi
     'secrets-reusable.yml',
     'actionlint-reusable.yml',
     'zizmor-reusable.yml',
+    'zizmor-read-only-reusable.yml',
     'security-alerts-monitor-reusable.yml',
     'scorecard-reusable.yml',
     'dependency-review-reusable.yml',
@@ -299,6 +300,7 @@ test('reusable security and hygiene workflows enforce SHA pinning, minimal permi
       .replace(/\r\n/g, '\n');
     assert.match(yml, /\non:\n {2}workflow_call:/, `${name} must trigger on workflow_call`);
     assert.match(yml, /\npermissions: \{\}\n/, `${name} must declare top-level permissions: {}`);
+    assert.match(yml, /\n {4}permissions:\n(?: {6}[a-z-]+: (?:read|write)\n)+/, `${name} must cap the rights of its job`);
     assert.match(yml, /\n {4}timeout-minutes: \d+\n/, `${name} must declare explicit timeout-minutes`);
     assert.match(yml, /\n {4}concurrency:\n/, `${name} must declare explicit concurrency`);
     assert.doesNotMatch(yml, /secrets:\s*inherit/, `${name} must not use secrets: inherit`);
@@ -325,9 +327,20 @@ test('reusable security and hygiene workflows enforce SHA pinning, minimal permi
   );
   assert.match(depReview, /forbid_runtime_deps:\s*\n[\s\S]*?type:\s*boolean[\s\S]*?default:\s*false/);
 
+  const [zizmor, zizmorReadOnly] = ['zizmor-reusable.yml', 'zizmor-read-only-reusable.yml'].map((name) =>
+    fs.readFileSync(path.join(REPO_ROOT, '.github', 'workflows', name), 'utf8')
+  );
+  const rights = (yml) => yml.match(/\n {4}permissions:\n((?: {6}[a-z-]+: \w+\n)+)/)[1].trim().split(/\n\s+/);
+  assert.deepEqual(rights(zizmor), ['contents: read', 'security-events: write']);
+  assert.deepEqual(rights(zizmorReadOnly), ['contents: read']);
+  assert.doesNotMatch(zizmorReadOnly, /advanced-security: true/, 'the read-only entry point must not upload');
+  const versions = (yml) => [...new Set([...yml.matchAll(/ {10}version: (\S+)|zizmor-action@(\S+)/g)].map((m) => m[1] || m[2]))].sort();
+  assert.deepEqual(versions(zizmorReadOnly), versions(zizmor), 'both entry points must run the same zizmor');
+
   const secMonitor = fs.readFileSync(
     path.join(REPO_ROOT, '.github', 'workflows', 'security-alerts-monitor-reusable.yml'),
     'utf8'
   );
   assert.match(secMonitor, /description: 'Optional fine-grained PAT with "Secret scanning alerts: read"/);
+  assert.doesNotMatch(secMonitor, /^ {6}contents:/m, 'the monitor reads no repository contents');
 });
